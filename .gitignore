@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.out
+*.plt
+*.sfc
+*.pfl
+*.inp
+*.csv
+*.geojson
+results/
+run/
+met/

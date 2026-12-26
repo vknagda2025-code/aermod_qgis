@@ -1,0 +1,417 @@
+"""AERMOD EIA Helper - 3-Tab QGIS DockWidget.
+
+Tab 1: Met Data conversion (Excel -> .sfc & .pfl)
+Tab 2: Source Layer creation & digitizing triggers (POINT, LINE, AREAPOLY, OPENPIT)
+Tab 3: DEM configuration, AERMOD execution & contour visualization
+"""
+
+import os
+from pathlib import Path
+from typing import Any, Optional
+
+try:
+    from PyQt5.QtCore import Qt, pyqtSignal
+    from PyQt5.QtGui import QColor, QFont
+    from PyQt5.QtWidgets import (
+        QComboBox,
+        QDockWidget,
+        QDoubleSpinBox,
+        QFormLayout,
+        QFrame,
+        QGroupBox,
+        QHBoxLayout,
+        QLabel,
+        QMessageBox,
+        QPushButton,
+        QScrollArea,
+        QSpinBox,
+        QTabWidget,
+        QTextEdit,
+        QVBoxLayout,
+        QWidget,
+    )
+    from qgis.core import (
+        QgsClassificationQuantile,
+        QgsGraduatedSymbolRenderer,
+        QgsProject,
+        QgsRendererRange,
+        QgsStyle,
+        QgsSymbol,
+        QgsVectorLayer,
+    )
+    from qgis.gui import QgsFileWidget
+    HAS_GUI = True
+except ImportError:
+    HAS_GUI = False
+    # Mock base class for headless environments
+    class QDockWidget:  # type: ignore
+        def __init__(self, *args, **kwargs):
+            pass
+
+from .core.met_converter import excel_to_sfc_pfl
+from .core.aermod_runner import run_aermod_pipeline
+from .source_layers import create_or_activate_source_layer, export_qgis_layers_to_dict
+
+
+class AermodDockWidget(QDockWidget):
+    """Main dock widget for AERMOD EIA dispersion modeling."""
+
+    def __init__(self, iface: Any, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.iface = iface
+        self.setWindowTitle("AERMOD EIA Helper")
+        self.setObjectName("AermodDockWidget")
+
+        if not HAS_GUI:
+            return
+
+        # Main container with tabs
+        self.main_widget = QWidget()
+        self.main_layout = QVBoxLayout(self.main_widget)
+        self.tabs = QTabWidget()
+        self.main_layout.addWidget(self.tabs)
+        self.setWidget(self.main_widget)
+
+        # Tab 1: Met Data
+        self.tab_met = QWidget()
+        self._setup_tab_met()
+        self.tabs.addTab(self.tab_met, "1. Met Data")
+
+        # Tab 2: Sources
+        self.tab_sources = QWidget()
+        self._setup_tab_sources()
+        self.tabs.addTab(self.tab_sources, "2. Sources")
+
+        # Tab 3: DEM & Run
+        self.tab_run = QWidget()
+        self._setup_tab_run()
+        self.tabs.addTab(self.tab_run, "3. DEM & Run")
+
+    # =========================================================================
+    # Tab 1: Meteorological Data Preprocessing
+    # =========================================================================
+    def _setup_tab_met(self):
+        layout = QVBoxLayout(self.tab_met)
+
+        grp_input = QGroupBox("Meteorological Excel Input")
+        form_layout = QFormLayout(grp_input)
+
+        self.fw_excel = QgsFileWidget()
+        self.fw_excel.setStorageMode(QgsFileWidget.GetFile)
+        self.fw_excel.setFilter("Excel Files (*.xlsx *.xls);;All Files (*.*)")
+        form_layout.addRow("Met Excel (.xlsx):", self.fw_excel)
+
+        self.spin_lat = QDoubleSpinBox()
+        self.spin_lat.setRange(-90.0, 90.0)
+        self.spin_lat.setDecimals(4)
+        self.spin_lat.setValue(34.0500)
+        form_layout.addRow("Latitude (°N):", self.spin_lat)
+
+        self.spin_lon = QDoubleSpinBox()
+        self.spin_lon.setRange(-180.0, 180.0)
+        self.spin_lon.setDecimals(4)
+        self.spin_lon.setValue(-118.2500)
+        form_layout.addRow("Longitude (°E):", self.spin_lon)
+
+        self.fw_met_out = QgsFileWidget()
+        self.fw_met_out.setStorageMode(QgsFileWidget.GetDirectory)
+        default_met_out = str(Path.home() / "aermod_projects" / "met")
+        self.fw_met_out.setFilePath(default_met_out)
+        form_layout.addRow("Output Folder:", self.fw_met_out)
+
+        layout.addWidget(grp_input)
+
+        self.btn_gen_met = QPushButton("Generate SFC & PFL")
+        self.btn_gen_met.setStyleSheet("font-weight: bold; padding: 6px;")
+        self.btn_gen_met.clicked.connect(self._on_generate_met_clicked)
+        layout.addWidget(self.btn_gen_met)
+
+        self.txt_met_log = QTextEdit()
+        self.txt_met_log.setReadOnly(True)
+        self.txt_met_log.setPlaceholderText("Meteorological conversion logs will appear here...")
+        layout.addWidget(self.txt_met_log)
+
+    def _on_generate_met_clicked(self):
+        xlsx_path = self.fw_excel.filePath().strip()
+        out_folder = self.fw_met_out.filePath().strip()
+        lat = self.spin_lat.value()
+        lon = self.spin_lon.value()
+
+        if not xlsx_path or not os.path.isfile(xlsx_path):
+            QMessageBox.warning(self, "Invalid Input", "Please select a valid meteorological Excel file (.xlsx).")
+            return
+        if not out_folder:
+            QMessageBox.warning(self, "Invalid Folder", "Please choose an output folder for .sfc and .pfl files.")
+            return
+
+        try:
+            self.txt_met_log.append(f"Starting met conversion: {xlsx_path}...")
+            sfc_file, pfl_file = excel_to_sfc_pfl(
+                xlsx_path=xlsx_path,
+                out_dir=out_folder,
+                lat=lat,
+                lon=lon,
+                site_name="SITE",
+            )
+            msg = (
+                f"Conversion Complete!\n"
+                f"- Surface file: {sfc_file}\n"
+                f"- Profile file: {pfl_file}\n"
+                f"Auto-populating paths in Tab 3 (DEM & Run)..."
+            )
+            self.txt_met_log.append(msg)
+            # Auto-fill Tab 3 pickers
+            self.fw_sfc.setFilePath(str(sfc_file))
+            self.fw_pfl.setFilePath(str(pfl_file))
+            self.tabs.setCurrentIndex(1)  # Advance to Sources tab
+        except Exception as exc:
+            self.txt_met_log.append(f"ERROR: {exc}")
+            QMessageBox.critical(self, "Met Conversion Error", str(exc))
+
+    # =========================================================================
+    # Tab 2: Emission Sources Layer Management
+    # =========================================================================
+    def _setup_tab_sources(self):
+        layout = QVBoxLayout(self.tab_sources)
+
+        info_lbl = QLabel(
+            "<b>Digitize Emission Sources:</b><br>"
+            "Click a button below to create or activate a layer with fixed schema "
+            "attributes (all emission rates in g/s, heights/distances in meters). "
+            "The native QGIS Add Feature tool will activate automatically."
+        )
+        info_lbl.setWordWrap(True)
+        layout.addWidget(info_lbl)
+
+        btn_grid = QVBoxLayout()
+
+        self.btn_add_point = QPushButton("Add Point (Stacks, Vents, Flares)")
+        self.btn_add_point.clicked.connect(lambda: self._on_add_source_clicked("POINT"))
+        btn_grid.addWidget(self.btn_add_point)
+
+        self.btn_add_line = QPushButton("Add Line (Roadways, Conveyors)")
+        self.btn_add_line.clicked.connect(lambda: self._on_add_source_clicked("LINE"))
+        btn_grid.addWidget(self.btn_add_line)
+
+        self.btn_add_poly = QPushButton("Add Polygon (Area / Storage Piles)")
+        self.btn_add_poly.clicked.connect(lambda: self._on_add_source_clicked("AREAPOLY"))
+        btn_grid.addWidget(self.btn_add_poly)
+
+        self.btn_add_pit = QPushButton("Add OpenPit (Surface Mines, Quarries)")
+        self.btn_add_pit.clicked.connect(lambda: self._on_add_source_clicked("OPENPIT"))
+        btn_grid.addWidget(self.btn_add_pit)
+
+        layout.addLayout(btn_grid)
+
+        # Status text showing active sources
+        self.lbl_src_status = QLabel("Ready to digitize sources.")
+        self.lbl_src_status.setWordWrap(True)
+        self.lbl_src_status.setStyleSheet("color: #444; font-style: italic;")
+        layout.addWidget(self.lbl_src_status)
+
+        layout.addStretch()
+
+    def _on_add_source_clicked(self, source_type: str):
+        try:
+            layer = create_or_activate_source_layer(source_type, iface=self.iface)
+            if layer:
+                count = layer.featureCount()
+                self.lbl_src_status.setText(
+                    f"Active Layer: <b>{layer.name()}</b> | Feature Count: <b>{count}</b><br>"
+                    f"Edit mode enabled. Digitize features on the map canvas and set attributes."
+                )
+        except Exception as exc:
+            QMessageBox.critical(self, "Layer Error", f"Failed to activate source layer: {exc}")
+
+    # =========================================================================
+    # Tab 3: DEM & AERMOD Execution
+    # =========================================================================
+    def _setup_tab_run(self):
+        layout = QVBoxLayout(self.tab_run)
+
+        grp_files = QGroupBox("Meteorology & Terrain Files")
+        form_files = QFormLayout(grp_files)
+
+        self.fw_sfc = QgsFileWidget()
+        self.fw_sfc.setStorageMode(QgsFileWidget.GetFile)
+        self.fw_sfc.setFilter("AERMOD Surface Files (*.sfc);;All Files (*.*)")
+        form_files.addRow("Surface Met (.sfc):", self.fw_sfc)
+
+        self.fw_pfl = QgsFileWidget()
+        self.fw_pfl.setStorageMode(QgsFileWidget.GetFile)
+        self.fw_pfl.setFilter("AERMOD Profile Files (*.pfl);;All Files (*.*)")
+        form_files.addRow("Profile Met (.pfl):", self.fw_pfl)
+
+        self.fw_dem = QgsFileWidget()
+        self.fw_dem.setStorageMode(QgsFileWidget.GetFile)
+        self.fw_dem.setFilter("DEM GeoTIFF (*.tif *.tiff *.dem);;All Files (*.*)")
+        form_files.addRow("Optional DEM GeoTIFF:", self.fw_dem)
+
+        self.fw_bin = QgsFileWidget()
+        self.fw_bin.setStorageMode(QgsFileWidget.GetDirectory)
+        default_bin = str(Path(__file__).parent / "bin")
+        self.fw_bin.setFilePath(default_bin)
+        form_files.addRow("EPA Bin Folder (bin/):", self.fw_bin)
+
+        self.fw_run_out = QgsFileWidget()
+        self.fw_run_out.setStorageMode(QgsFileWidget.GetDirectory)
+        default_run_out = str(Path.home() / "aermod_projects" / "run")
+        self.fw_run_out.setFilePath(default_run_out)
+        form_files.addRow("Run Working Folder:", self.fw_run_out)
+
+        layout.addWidget(grp_files)
+
+        grp_params = QGroupBox("Model Simulation Parameters")
+        form_params = QFormLayout(grp_params)
+
+        self.cmb_pollutant = QComboBox()
+        self.cmb_pollutant.addItems(["PM10", "PM2.5", "SO2", "NOx"])
+        form_params.addRow("Pollutant:", self.cmb_pollutant)
+
+        self.cmb_avg_time = QComboBox()
+        self.cmb_avg_time.addItems(["24", "1", "ANNUAL"])
+        form_params.addRow("Averaging Period (hrs):", self.cmb_avg_time)
+
+        self.spin_grid_spacing = QSpinBox()
+        self.spin_grid_spacing.setRange(10, 5000)
+        self.spin_grid_spacing.setSingleStep(50)
+        self.spin_grid_spacing.setValue(100)
+        self.spin_grid_spacing.setSuffix(" m")
+        form_params.addRow("Receptor Grid Spacing:", self.spin_grid_spacing)
+
+        self.spin_grid_radius = QSpinBox()
+        self.spin_grid_radius.setRange(200, 50000)
+        self.spin_grid_radius.setSingleStep(500)
+        self.spin_grid_radius.setValue(1000)
+        self.spin_grid_radius.setSuffix(" m")
+        form_params.addRow("Receptor Grid Radius:", self.spin_grid_radius)
+
+        layout.addWidget(grp_params)
+
+        self.btn_run = QPushButton("Run AERMOD")
+        self.btn_run.setStyleSheet("font-weight: bold; background-color: #2b78e4; color: white; padding: 8px;")
+        self.btn_run.clicked.connect(self._on_run_aermod_clicked)
+        layout.addWidget(self.btn_run)
+
+        self.txt_run_log = QTextEdit()
+        self.txt_run_log.setReadOnly(True)
+        self.txt_run_log.setPlaceholderText("Execution log and results summary...")
+        layout.addWidget(self.txt_run_log)
+
+    def _on_run_aermod_clicked(self):
+        sfc_path = self.fw_sfc.filePath().strip()
+        pfl_path = self.fw_pfl.filePath().strip()
+        dem_path = self.fw_dem.filePath().strip() or None
+        bin_dir = self.fw_bin.filePath().strip()
+        out_dir = self.fw_run_out.filePath().strip()
+
+        pollutant = self.cmb_pollutant.currentText()
+        avg_time = self.cmb_avg_time.currentText()
+        grid_spacing = self.spin_grid_spacing.value()
+        grid_radius = self.spin_grid_radius.value()
+
+        if not sfc_path or not os.path.isfile(sfc_path):
+            QMessageBox.warning(self, "Missing Met", "Please select a valid .sfc surface meteorology file.")
+            return
+        if not pfl_path or not os.path.isfile(pfl_path):
+            QMessageBox.warning(self, "Missing Met", "Please select a valid .pfl profile meteorology file.")
+            return
+        if not out_dir:
+            QMessageBox.warning(self, "Missing Directory", "Please select a run working directory.")
+            return
+
+        self.txt_run_log.clear()
+        self.txt_run_log.append("=== Starting AERMOD Simulation Pipeline ===")
+
+        # 1. Export digitized QGIS source layers
+        try:
+            sources_dict = export_qgis_layers_to_dict()
+            total_srcs = (
+                len(sources_dict.get("POINT", []))
+                + len(sources_dict.get("LINE", []))
+                + len(sources_dict.get("AREAPOLY", []))
+                + len(sources_dict.get("OPENPIT", []))
+            )
+            self.txt_run_log.append(f"Exported {total_srcs} source feature(s) from active project layers.")
+        except Exception as exc:
+            self.txt_run_log.append(f"Failed to export source layers: {exc}")
+            sources_dict = {}
+
+        # 2. Invoke core pure-Python pipeline runner
+        try:
+            self.txt_run_log.append("Building input deck and executing pipeline...")
+            result = run_aermod_pipeline(
+                sources_geojson_dict=sources_dict,
+                sfc_path=sfc_path,
+                pfl_path=pfl_path,
+                dem_path=dem_path,
+                output_dir=out_dir,
+                bin_dir=bin_dir,
+                pollutant=pollutant,
+                avg_time=avg_time,
+                grid_spacing=grid_spacing,
+                grid_radius=grid_radius,
+            )
+
+            # Log warnings
+            for warn in result.get("warnings", []):
+                self.txt_run_log.append(f"[WARNING] {warn}")
+
+            # Check execution status
+            if not result.get("ok"):
+                self.txt_run_log.append("\n=== Simulation Incomplete / Errors Occurred ===")
+                for err in result.get("errors", []):
+                    self.txt_run_log.append(f"[ERROR] {err}")
+                QMessageBox.warning(
+                    self,
+                    "AERMOD Execution Notice",
+                    "AERMOD did not complete successfully. See log panel for details.",
+                )
+                return
+
+            # Success
+            self.txt_run_log.append("\n=== Simulation Finished Successfully! ===")
+            self.txt_run_log.append(f"Results CSV: {result['csv_path']}")
+            self.txt_run_log.append(f"Contours GeoJSON: {result['contours_path']}")
+
+            # Load contours onto QGIS canvas
+            contours_path = result.get("contours_path")
+            if contours_path and os.path.isfile(contours_path):
+                self._load_contours_layer(contours_path, pollutant, avg_time)
+
+            QMessageBox.information(
+                self,
+                "Simulation Complete",
+                f"AERMOD run completed successfully!\n"
+                f"Results saved to:\n{result['csv_path']}\n"
+                f"Dispersion contours loaded onto QGIS canvas.",
+            )
+
+        except Exception as exc:
+            self.txt_run_log.append(f"\nFATAL PIPELINE ERROR: {exc}")
+            QMessageBox.critical(self, "Pipeline Error", str(exc))
+
+    def _load_contours_layer(self, geojson_path: str, pollutant: str, avg_time: str):
+        """Load and style dispersion contour polygons with a graduated color ramp."""
+        layer_title = f"AERMOD {pollutant} ({avg_time}h) Contours"
+        vlayer = QgsVectorLayer(geojson_path, layer_title, "ogr")
+        if not vlayer.isValid():
+            self.txt_run_log.append("Warning: Could not create QGIS vector layer for contours.geojson.")
+            return
+
+        try:
+            # Apply graduated renderer on 'value' property
+            renderer = QgsGraduatedSymbolRenderer()
+            renderer.setClassAttribute("value")
+            ramp = QgsStyle().defaultStyle().colorRamp("YlOrRd") or QgsStyle().defaultStyle().colorRamp("Viridis")
+            if ramp:
+                renderer.updateColorRamp(ramp)
+                renderer.setClassificationMethod(QgsClassificationQuantile())
+                renderer.updateClasses(vlayer, 6)
+                vlayer.setRenderer(renderer)
+        except Exception:
+            # Fallback to default rendering if graduated styling fails
+            pass
+
+        QgsProject.instance().addMapLayer(vlayer)
+        self.txt_run_log.append(f"Loaded layer '{layer_title}' onto QGIS canvas.")

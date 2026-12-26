@@ -1,0 +1,16 @@
+[general]
+name=AERMOD EIA Helper
+qgisMinimumVersion=3.28
+description=AERMOD air quality dispersion modeling EIA helper for local Windows 11 execution using pyaermod and EPA binaries.
+version=0.1.0
+author=AERMOD EIA Helper Team
+email=support@example.com
+about=AERMOD EIA Helper provides end-to-end integration for air quality impact assessments in QGIS. It handles meteorological data conversion (Excel to .sfc/.pfl), fixed-schema emission source digitizing (Point, Line, AreaPoly, OpenPit), automated 5-pathway aermod.inp generation via pyaermod, EPA binary execution, and automatic contour visualization.
+tracker=https://github.com/vknagda2025-code/aermod_qgis/issues
+repository=https://github.com/vknagda2025-code/aermod_qgis
+tags=air quality, aermod, dispersion, eia, meteorology, contours, emission, environment
+homepage=https://github.com/vknagda2025-code/aermod_qgis
+category=Analysis
+icon=icon.png
+experimental=False
+deprecated=False
