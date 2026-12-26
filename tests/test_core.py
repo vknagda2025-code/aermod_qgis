@@ -162,6 +162,86 @@ def test_excel_to_sfc_pfl_missing_columns(tmp_path: Path):
     assert "Missing required meteorological column" in str(excinfo.value)
 
 
+def test_excel_to_sfc_pfl_absurd_data_points_to_exact_rows(tmp_path: Path):
+    """Verify that absurd or corrupted meteorological data raises MetValidationError and points to exact Excel row numbers."""
+    from aermod_qgis.core.met_converter import MetValidationError, validate_met_excel
+
+    # Excel rows:
+    # Row 1: Header
+    # Row 2 (Index 0): Valid
+    # Row 3 (Index 1): Unparseable date 'CORRUPT_DATE'
+    # Row 4 (Index 2): Temperature 310 K (>180°C, Kelvin entered instead of Celsius)
+    # Row 5 (Index 3): Negative wind speed -4.5 m/s
+    df_absurd = pd.DataFrame({
+        "datetime": ["2024-01-01 01:00", "CORRUPT_DATE", "2024-01-01 03:00", "2024-01-01 04:00"],
+        "wd": [180.0, 200.0, 450.0, 90.0],  # Row 4 has wd > 360
+        "ws": [2.5, 3.0, 15.0, -4.5],       # Row 5 has negative ws
+        "temp_c": [22.0, 24.0, 310.0, 20.0],# Row 4 has Kelvin temp
+        "rh": [60.0, 65.0, 150.0, 50.0],    # Row 4 has RH > 100%
+        "cloud": [2.0, 3.0, 1.0, 0.0],
+    })
+
+    xlsx_path = tmp_path / "absurd_met.xlsx"
+    df_absurd.to_excel(xlsx_path, index=False)
+
+    # 1. Test standalone audit function
+    report = validate_met_excel(xlsx_path)
+    assert report.is_valid is False
+    assert len(report.fatal_errors) >= 3
+
+    # Check exact Excel row pointers
+    fatal_rows = [f.excel_row for f in report.fatal_errors]
+    assert 3 in fatal_rows  # Row 3: CORRUPT_DATE
+    assert 4 in fatal_rows  # Row 4: 310°C Kelvin
+    assert 5 in fatal_rows  # Row 5: -4.5 m/s negative ws
+
+    # Check that error descriptions are clear and informative
+    summary = report.summary_text()
+    assert "[Excel Row 3]" in summary
+    assert "[Excel Row 4]" in summary
+    assert "[Excel Row 5]" in summary
+    assert "Kelvin" in summary
+    assert "Negative wind speed" in summary
+
+    # 2. Test excel_to_sfc_pfl raises MetValidationError
+    with pytest.raises(MetValidationError) as excinfo:
+        excel_to_sfc_pfl(xlsx_path, tmp_path, lat=28.6139, lon=77.2090)
+
+    err = excinfo.value
+    assert hasattr(err, "report")
+    assert any(f.excel_row == 3 for f in err.errors)
+    assert any(f.excel_row == 4 for f in err.errors)
+    assert any(f.excel_row == 5 for f in err.errors)
+
+
+def test_excel_to_sfc_pfl_recovers_sentinels_and_calms(tmp_path: Path):
+    """Verify that isolated -999 sentinels and 'CALM' strings are auto-corrected with audit warnings."""
+    dates = pd.date_range("2024-01-01 00:00:00", periods=24, freq="h")
+    df_sentinels = pd.DataFrame({
+        "datetime": dates,
+        "wd": [180.0 if i != 2 else -999.0 for i in range(24)],  # Row 4 (index 2) has -999 sentinel
+        "ws": ["CALM" if i == 0 else (1.5 if i != 5 else -999.0) for i in range(24)], # Row 2 has CALM, Row 7 has -999
+        "temp_c": [20.0 if i != 3 else -999.0 for i in range(24)], # Row 5 has -999 sentinel
+        "rh": [60.0 for _ in range(24)],
+        "cloud": [3.0 for _ in range(24)],
+    })
+
+    xlsx_path = tmp_path / "sentinels_met.xlsx"
+    df_sentinels.to_excel(xlsx_path, index=False)
+
+    out_dir = tmp_path / "recovered_out"
+    sfc_p, pfl_p = excel_to_sfc_pfl(xlsx_path, out_dir, lat=20.0, lon=78.0)
+
+    assert sfc_p.is_file()
+    assert pfl_p.is_file()
+
+    # Verify no NaN values remained after interpolation
+    parsed_sfc = read_surface_file(sfc_p)
+    assert parsed_sfc["data"].isna().sum().sum() == 0
+    # Calm was converted to 0.5
+    assert parsed_sfc["data"].iloc[0]["wind_speed"] >= 0.5
+
+
 # =============================================================================
 # 3. AERMOD Runner & Input Deck Tests
 # =============================================================================

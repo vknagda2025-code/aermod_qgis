@@ -15,7 +15,13 @@ from .schema import (
     get_schema_field_names,
     validate_attributes,
 )
-from .met_converter import excel_to_sfc_pfl
+from .met_converter import (
+    excel_to_sfc_pfl,
+    validate_met_excel,
+    MetValidationError,
+    MetQAQCReport,
+    MetQAQCFinding,
+)
 from .aermod_runner import (
     run_aermod_pipeline,
     generate_aermod_inp,
@@ -32,6 +38,10 @@ __all__ = [
     "get_schema_field_names",
     "validate_attributes",
     "excel_to_sfc_pfl",
+    "validate_met_excel",
+    "MetValidationError",
+    "MetQAQCReport",
+    "MetQAQCFinding",
     "run_aermod_pipeline",
     "generate_aermod_inp",
     "parse_plotfile_to_csv_and_geojson",

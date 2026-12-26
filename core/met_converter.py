@@ -1,39 +1,640 @@
-"""Pure Python Meteorological Data Converter for AERMOD.
+"""Pure Python Meteorological Data Converter & QA/QC Validator for AERMOD.
 
 Converts onsite weather data from Excel (.xlsx) to AERMOD-ready surface (.sfc)
 and profile (.pfl) meteorological files.
 
+Includes comprehensive Meteorological QA/QC auditing:
+- Detects missing/corrupt values and sentinel codes (-999, -99, 999, CALM, N/A)
+- Flags physical out-of-bounds extremes with exact Excel row numbers
+- Identifies unit confusions (Kelvin vs Celsius, km/h vs m/s, Fahrenheit)
+- Audits timestamp continuity, duplicate hours, and time gaps
+- Auto-imputes minor isolated missing values with adjacent hour interpolation
+
 CRITICAL: Pure Python module - DO NOT IMPORT qgis.core or PyQt.
 """
 
+from dataclasses import dataclass, field
 from datetime import datetime
 import math
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
 
-# Column alias mapping for case-insensitive matching
-COLUMN_ALIASES: Dict[str, List[str]] = {
-    "datetime": ["datetime", "date_time", "timestamp", "date", "time", "datum", "dt"],
-    "wd": ["wd", "wind_dir", "wind_direction", "direction", "dir", "wdir"],
-    "ws": ["ws", "wind_speed", "wind_spd", "speed", "spd", "wspd"],
-    "temp_c": ["temp_c", "temp", "temperature", "temperature_c", "t_c", "t", "tempc"],
-    "rh": ["rh", "relative_humidity", "rel_humidity", "humidity", "rel_hum"],
-    "cloud": ["cloud", "cloud_cover", "ccvr", "clouds", "cloudcover", "sky_cover", "cvr"],
+# Sentinel codes commonly used in Indian and international met datasets
+SENTINEL_NUMBERS = {-999, -999.0, -9999, -9999.0, -99, -99.0, 999, 999.0, 9999, 9999.0, 99.9, 999.9}
+SENTINEL_STRINGS = {
+    "calm", "n/a", "na", "null", "none", "--", "---", "-", "#value!",
+    "#n/a", "fault", "err", "error", "inv", "nan", "missing", "nd", "nil"
 }
+
+# Column alias mapping for case-insensitive matching with unit stripping
+COLUMN_ALIASES: Dict[str, List[str]] = {
+    "datetime": [
+        "datetime", "date_time", "timestamp", "date", "time", "datum", "dt",
+        "date & time", "date and time", "date/time", "date-time"
+    ],
+    "wd": [
+        "wd", "wind_dir", "wind_direction", "direction", "dir", "wdir",
+        "wind direction (deg)", "wind direction(deg)", "wd (deg)", "wd(deg)",
+        "wind dir", "wind_dir_deg", "wd_deg"
+    ],
+    "ws": [
+        "ws", "wind_speed", "wind_spd", "speed", "spd", "wspd",
+        "wind speed (m/s)", "wind speed(m/s)", "ws (m/s)", "ws(m/s)",
+        "wind_speed_ms", "ws_ms", "wind speed"
+    ],
+    "temp_c": [
+        "temp_c", "temp", "temperature", "temperature_c", "t_c", "t", "tempc",
+        "temperature (c)", "temperature (°c)", "temp (c)", "temp (°c)",
+        "temp_celsius", "ambient_temp", "ambient temperature"
+    ],
+    "rh": [
+        "rh", "relative_humidity", "rel_humidity", "humidity", "rel_hum",
+        "rh (%)", "relative humidity (%)", "rel humidity (%)", "humidity (%)",
+        "rh_percent", "rel_humidity_pct"
+    ],
+    "cloud": [
+        "cloud", "cloud_cover", "ccvr", "clouds", "cloudcover", "sky_cover", "cvr",
+        "cloud cover (tenths)", "cloud (tenths)", "cloud_cover_tenths",
+        "cloud cover (%)", "cloud (%)", "total cloud cover"
+    ],
+}
+
+
+@dataclass
+class MetQAQCFinding:
+    """A single diagnostic observation from the meteorological audit."""
+    severity: str          # 'FATAL', 'WARNING', or 'INFO'
+    excel_row: Optional[int]  # 1-indexed Excel row number (Row 1 = header, Row 2 = data[0])
+    column: str            # Meteorological parameter name
+    value: Any             # Offending raw value
+    message: str           # Detailed diagnostic description and recommendation
+
+
+@dataclass
+class MetQAQCReport:
+    """Comprehensive meteorological audit and validation report."""
+    is_valid: bool
+    total_rows: int
+    findings: List[MetQAQCFinding] = field(default_factory=list)
+
+    @property
+    def fatal_errors(self) -> List[MetQAQCFinding]:
+        return [f for f in self.findings if f.severity == "FATAL"]
+
+    @property
+    def warnings(self) -> List[MetQAQCFinding]:
+        return [f for f in self.findings if f.severity == "WARNING"]
+
+    @property
+    def info_messages(self) -> List[MetQAQCFinding]:
+        return [f for f in self.findings if f.severity == "INFO"]
+
+    def summary_text(self) -> str:
+        """Return formatted multi-line human-readable QA/QC audit report."""
+        lines = [
+            "================================================================================",
+            "METEOROLOGICAL DATA QA/QC AUDIT REPORT",
+            "================================================================================",
+            f"Total Data Rows Evaluated: {self.total_rows}",
+            f"Status: {'FAILED - ACTION REQUIRED' if not self.is_valid else 'PASSED'}",
+            f"Summary: {len(self.fatal_errors)} Fatal Error(s), {len(self.warnings)} Warning(s), {len(self.info_messages)} Info Note(s)",
+            "--------------------------------------------------------------------------------",
+        ]
+
+        if self.fatal_errors:
+            lines.append("❌ FATAL ERRORS (AERMOD execution blocked until fixed in Excel):")
+            for f in self.fatal_errors:
+                row_str = f"[Excel Row {f.excel_row}]" if f.excel_row else "[Dataset]"
+                lines.append(f"  • {row_str} {f.column}: {f.message} (Value: {f.value!r})")
+            lines.append("--------------------------------------------------------------------------------")
+
+        if self.warnings:
+            lines.append("⚠️ WARNINGS & POTENTIAL DATA ABSURDITIES:")
+            for f in self.warnings[:25]:  # Limit display to top 25
+                row_str = f"[Excel Row {f.excel_row}]" if f.excel_row else "[Dataset]"
+                lines.append(f"  • {row_str} {f.column}: {f.message} (Value: {f.value!r})")
+            if len(self.warnings) > 25:
+                lines.append(f"  ... and {len(self.warnings) - 25} more warnings.")
+            lines.append("--------------------------------------------------------------------------------")
+
+        if self.info_messages and len(self.info_messages) <= 10:
+            lines.append("ℹ️ AUTOMATIC ADJUSTMENTS & INFO:")
+            for f in self.info_messages:
+                row_str = f"[Excel Row {f.excel_row}]" if f.excel_row else "[Dataset]"
+                lines.append(f"  • {row_str} {f.column}: {f.message}")
+            lines.append("--------------------------------------------------------------------------------")
+
+        lines.append("================================================================================")
+        return "\n".join(lines)
+
+
+class MetValidationError(ValueError):
+    """Raised when meteorological Excel file contains unrecoverable errors."""
+
+    def __init__(self, message: str, report: MetQAQCReport):
+        super().__init__(message)
+        self.report = report
+        self.errors = report.fatal_errors
+        self.warnings = report.warnings
+
+    def __str__(self) -> str:
+        return f"{super().__str__()}\n\n{self.report.summary_text()}"
+
+
+class MetConversionTuple(tuple):
+    """2-tuple containing (sfc_path, pfl_path) with attached QA/QC report."""
+
+    def __new__(cls, sfc_path: Path, pfl_path: Path, report: Optional[MetQAQCReport] = None):
+        obj = super().__new__(cls, (sfc_path, pfl_path))
+        obj.sfc_path = sfc_path
+        obj.pfl_path = pfl_path
+        obj.report = report
+        return obj
+
+
+def _clean_header(name: str) -> str:
+    """Normalize header string for fuzzy alias comparison."""
+    return re.sub(r"[^a-z0-9]", "", str(name).strip().lower())
 
 
 def _resolve_column(df_columns: List[str], expected_key: str) -> Optional[str]:
     """Find matching column name in DataFrame using alias list (case-insensitive)."""
-    norm_cols = {c.strip().lower(): c for c in df_columns}
+    norm_cols = {_clean_header(c): c for c in df_columns}
     aliases = COLUMN_ALIASES.get(expected_key, [expected_key])
     for alias in aliases:
-        if alias.lower() in norm_cols:
-            return norm_cols[alias.lower()]
+        cleaned_alias = _clean_header(alias)
+        if cleaned_alias in norm_cols:
+            return norm_cols[cleaned_alias]
     return None
+
+
+def _is_sentinel_missing(val: Any) -> bool:
+    """Check if value represents a missing or error sentinel."""
+    if val is None or pd.isna(val):
+        return True
+    if isinstance(val, (int, float)):
+        return val in SENTINEL_NUMBERS or np.isnan(val)
+    val_str = str(val).strip().lower()
+    return val_str in SENTINEL_STRINGS
+
+
+def validate_and_clean_met_dataframe(
+    df: pd.DataFrame,
+    matched_cols: Dict[str, str],
+) -> Tuple[pd.DataFrame, MetQAQCReport]:
+    """Perform rigorous physical range and continuity QA/QC on met data.
+
+    Points to exact Excel row numbers (header is Row 1, data row i is Row i + 2).
+
+    Returns:
+        Tuple of (cleaned_df, qa_qc_report)
+    """
+    total_rows = len(df)
+    findings: List[MetQAQCFinding] = []
+    clean_df = df.copy()
+
+    # -------------------------------------------------------------------------
+    # 1. Datetime Audit
+    # -------------------------------------------------------------------------
+    dt_col = matched_cols["datetime"]
+    parsed_dates: List[Optional[datetime]] = []
+
+    for idx, raw_val in enumerate(df[dt_col]):
+        excel_row = idx + 2
+        if _is_sentinel_missing(raw_val):
+            findings.append(
+                MetQAQCFinding(
+                    severity="FATAL",
+                    excel_row=excel_row,
+                    column="datetime",
+                    value=raw_val,
+                    message="Missing or empty datetime cell. Every hourly record requires a valid timestamp.",
+                )
+            )
+            parsed_dates.append(None)
+            continue
+
+        try:
+            parsed = pd.to_datetime(raw_val)
+            parsed_dates.append(parsed.to_pydatetime() if hasattr(parsed, "to_pydatetime") else parsed)
+        except Exception:
+            findings.append(
+                MetQAQCFinding(
+                    severity="FATAL",
+                    excel_row=excel_row,
+                    column="datetime",
+                    value=raw_val,
+                    message="Cannot parse timestamp. Supported formats: YYYY-MM-DD HH:MM, DD/MM/YYYY HH:MM, MM/DD/YYYY HH:MM.",
+                )
+            )
+            parsed_dates.append(None)
+
+    # Check chronological order, duplicates, and gaps for valid dates
+    valid_indices = [i for i, d in enumerate(parsed_dates) if d is not None]
+    seen_dates = set()
+    for pos, i in enumerate(valid_indices):
+        d = parsed_dates[i]
+        excel_row = i + 2
+
+        if d in seen_dates:
+            findings.append(
+                MetQAQCFinding(
+                    severity="FATAL",
+                    excel_row=excel_row,
+                    column="datetime",
+                    value=str(d),
+                    message=f"Duplicate timestamp '{d}'. Each observation hour must be distinct.",
+                )
+            )
+        seen_dates.add(d)
+
+        if pos > 0:
+            prev_i = valid_indices[pos - 1]
+            prev_d = parsed_dates[prev_i]
+            if d < prev_d:
+                findings.append(
+                    MetQAQCFinding(
+                        severity="FATAL",
+                        excel_row=excel_row,
+                        column="datetime",
+                        value=str(d),
+                        message=f"Timestamp '{d}' is earlier than previous row timestamp '{prev_d}' (out of chronological order).",
+                    )
+                )
+            else:
+                gap_hours = (d - prev_d).total_seconds() / 3600.0
+                if gap_hours > 1.1:
+                    findings.append(
+                        MetQAQCFinding(
+                            severity="WARNING",
+                            excel_row=excel_row,
+                            column="datetime",
+                            value=f"{gap_hours:.1f} hrs gap",
+                            message=f"Gap of {int(gap_hours)} hour(s) detected between Row {prev_i + 2} ({prev_d}) and Row {excel_row} ({d}). AERMOD assumes continuous hourly meteorology.",
+                        )
+                    )
+
+    # -------------------------------------------------------------------------
+    # 2. Temperature Audit (temp_c)
+    # -------------------------------------------------------------------------
+    temp_col = matched_cols["temp_c"]
+    temp_vals = []
+    for idx, raw_val in enumerate(df[temp_col]):
+        excel_row = idx + 2
+        if _is_sentinel_missing(raw_val):
+            findings.append(
+                MetQAQCFinding(
+                    severity="WARNING",
+                    excel_row=excel_row,
+                    column="temp_c",
+                    value=raw_val,
+                    message="Missing sentinel detected in temperature. Will be auto-imputed from adjacent hours.",
+                )
+            )
+            temp_vals.append(np.nan)
+            continue
+
+        try:
+            val = float(raw_val)
+        except (ValueError, TypeError):
+            findings.append(
+                MetQAQCFinding(
+                    severity="FATAL",
+                    excel_row=excel_row,
+                    column="temp_c",
+                    value=raw_val,
+                    message=f"Non-numeric temperature value '{raw_val}'.",
+                )
+            )
+            temp_vals.append(np.nan)
+            continue
+
+        # Physical bounds checks
+        if val > 180.0:
+            findings.append(
+                MetQAQCFinding(
+                    severity="FATAL",
+                    excel_row=excel_row,
+                    column="temp_c",
+                    value=val,
+                    message=f"Temperature is {val}°C (>180°C). This was likely recorded in Kelvin (e.g. {val} K = {val - 273.15:.1f}°C)! AERMOD requires Celsius.",
+                )
+            )
+        elif 60.0 < val <= 180.0:
+            c_conv = (val - 32.0) * (5.0 / 9.0)
+            findings.append(
+                MetQAQCFinding(
+                    severity="WARNING",
+                    excel_row=excel_row,
+                    column="temp_c",
+                    value=val,
+                    message=f"Abnormally high temperature ({val}°C). Values in this range typically indicate Fahrenheit ({val}°F = {c_conv:.1f}°C). Check your units.",
+                )
+            )
+        elif val < -50.0:
+            findings.append(
+                MetQAQCFinding(
+                    severity="FATAL",
+                    excel_row=excel_row,
+                    column="temp_c",
+                    value=val,
+                    message=f"Temperature is {val}°C (below realistic ambient air limits of -50°C).",
+                )
+            )
+
+        temp_vals.append(val)
+
+    # -------------------------------------------------------------------------
+    # 3. Wind Speed Audit (ws)
+    # -------------------------------------------------------------------------
+    ws_col = matched_cols["ws"]
+    ws_vals = []
+    for idx, raw_val in enumerate(df[ws_col]):
+        excel_row = idx + 2
+        # Special check for 'CALM' string in wind speed
+        if isinstance(raw_val, str) and raw_val.strip().lower() == "calm":
+            findings.append(
+                MetQAQCFinding(
+                    severity="INFO",
+                    excel_row=excel_row,
+                    column="ws",
+                    value=raw_val,
+                    message="'CALM' wind speed recorded. Converted to AERMOD minimum threshold (0.5 m/s).",
+                )
+            )
+            ws_vals.append(0.5)
+            continue
+
+        if _is_sentinel_missing(raw_val):
+            findings.append(
+                MetQAQCFinding(
+                    severity="WARNING",
+                    excel_row=excel_row,
+                    column="ws",
+                    value=raw_val,
+                    message="Missing sentinel detected in wind speed. Will be auto-imputed.",
+                )
+            )
+            ws_vals.append(np.nan)
+            continue
+
+        try:
+            val = float(raw_val)
+        except (ValueError, TypeError):
+            findings.append(
+                MetQAQCFinding(
+                    severity="FATAL",
+                    excel_row=excel_row,
+                    column="ws",
+                    value=raw_val,
+                    message=f"Non-numeric wind speed value '{raw_val}'.",
+                )
+            )
+            ws_vals.append(np.nan)
+            continue
+
+        if val < 0.0:
+            findings.append(
+                MetQAQCFinding(
+                    severity="FATAL",
+                    excel_row=excel_row,
+                    column="ws",
+                    value=val,
+                    message=f"Negative wind speed ({val} m/s) is physically impossible.",
+                )
+            )
+        elif val > 45.0:
+            kmh_eq = val * 3.6
+            findings.append(
+                MetQAQCFinding(
+                    severity="WARNING",
+                    excel_row=excel_row,
+                    column="ws",
+                    value=val,
+                    message=f"Wind speed {val} m/s is abnormally high (>45 m/s or {kmh_eq:.1f} km/h). If your anemometer records in km/h or knots, convert to m/s (1 m/s = 3.6 km/h).",
+                )
+            )
+        elif 0.0 <= val < 0.5:
+            findings.append(
+                MetQAQCFinding(
+                    severity="INFO",
+                    excel_row=excel_row,
+                    column="ws",
+                    value=val,
+                    message=f"Calm wind speed ({val:.2f} m/s) clipped to AERMOD screening minimum (0.50 m/s).",
+                )
+            )
+
+        ws_vals.append(val)
+
+    # -------------------------------------------------------------------------
+    # 4. Wind Direction Audit (wd)
+    # -------------------------------------------------------------------------
+    wd_col = matched_cols["wd"]
+    wd_vals = []
+    for idx, raw_val in enumerate(df[wd_col]):
+        excel_row = idx + 2
+        if _is_sentinel_missing(raw_val):
+            findings.append(
+                MetQAQCFinding(
+                    severity="WARNING",
+                    excel_row=excel_row,
+                    column="wd",
+                    value=raw_val,
+                    message="Missing sentinel detected in wind direction. Will be auto-imputed.",
+                )
+            )
+            wd_vals.append(np.nan)
+            continue
+
+        try:
+            val = float(raw_val)
+        except (ValueError, TypeError):
+            findings.append(
+                MetQAQCFinding(
+                    severity="FATAL",
+                    excel_row=excel_row,
+                    column="wd",
+                    value=raw_val,
+                    message=f"Non-numeric wind direction value '{raw_val}'.",
+                )
+            )
+            wd_vals.append(np.nan)
+            continue
+
+        if val < 0.0 or val > 360.0:
+            wrapped = val % 360.0
+            if wrapped == 0.0:
+                wrapped = 360.0
+            findings.append(
+                MetQAQCFinding(
+                    severity="WARNING",
+                    excel_row=excel_row,
+                    column="wd",
+                    value=val,
+                    message=f"Wind direction {val}° is outside azimuth [0°, 360°]. Wrapped to {wrapped:.1f}°.",
+                )
+            )
+
+        wd_vals.append(val)
+
+    # -------------------------------------------------------------------------
+    # 5. Relative Humidity Audit (rh)
+    # -------------------------------------------------------------------------
+    rh_col = matched_cols["rh"]
+    rh_vals = []
+    for idx, raw_val in enumerate(df[rh_col]):
+        excel_row = idx + 2
+        if _is_sentinel_missing(raw_val):
+            rh_vals.append(np.nan)
+            continue
+
+        try:
+            val = float(raw_val)
+        except (ValueError, TypeError):
+            rh_vals.append(np.nan)
+            continue
+
+        if val < 0.0 or val > 100.0:
+            findings.append(
+                MetQAQCFinding(
+                    severity="WARNING",
+                    excel_row=excel_row,
+                    column="rh",
+                    value=val,
+                    message=f"Relative humidity {val}% outside [0%, 100%]. Clamped to bounds.",
+                )
+            )
+
+        rh_vals.append(val)
+
+    # -------------------------------------------------------------------------
+    # 6. Cloud Cover Audit (cloud)
+    # -------------------------------------------------------------------------
+    cloud_col = matched_cols["cloud"]
+    cloud_vals = []
+    for idx, raw_val in enumerate(df[cloud_col]):
+        excel_row = idx + 2
+        if _is_sentinel_missing(raw_val):
+            cloud_vals.append(np.nan)
+            continue
+
+        try:
+            val = float(raw_val)
+        except (ValueError, TypeError):
+            cloud_vals.append(np.nan)
+            continue
+
+        if val < 0.0:
+            findings.append(
+                MetQAQCFinding(
+                    severity="WARNING",
+                    excel_row=excel_row,
+                    column="cloud",
+                    value=val,
+                    message=f"Negative cloud cover {val}. Reset to 0.",
+                )
+            )
+        elif val > 100.0:
+            findings.append(
+                MetQAQCFinding(
+                    severity="WARNING",
+                    excel_row=excel_row,
+                    column="cloud",
+                    value=val,
+                    message=f"Cloud cover {val} exceeds 100%. Clamped to 100%.",
+                )
+            )
+
+        cloud_vals.append(val)
+
+    # Build clean dataframe series with intelligent interpolation of minor gaps
+    clean_df["_clean_dt"] = parsed_dates
+    clean_df["_clean_temp"] = pd.Series(temp_vals).interpolate(method="linear", limit=3).bfill().ffill()
+    clean_df["_clean_ws"] = pd.Series(ws_vals).interpolate(method="linear", limit=3).bfill().ffill()
+    clean_df["_clean_wd"] = pd.Series(wd_vals).interpolate(method="linear", limit=3).bfill().ffill()
+    clean_df["_clean_rh"] = pd.Series(rh_vals).fillna(50.0).clip(0.0, 100.0)
+    clean_df["_clean_cloud"] = pd.Series(cloud_vals).fillna(0.0).clip(0.0, 100.0)
+
+    # Determine validation status: valid if NO fatal errors
+    is_valid = not any(f.severity == "FATAL" for f in findings)
+    report = MetQAQCReport(is_valid=is_valid, total_rows=total_rows, findings=findings)
+
+    return clean_df, report
+
+
+def validate_met_excel(xlsx_path: Union[str, Path]) -> MetQAQCReport:
+    """Run standalone QA/QC audit on a meteorological Excel file without generating files.
+
+    Args:
+        xlsx_path: Path to the input .xlsx file.
+
+    Returns:
+        MetQAQCReport with all findings, fatal errors, and warnings.
+    """
+    xlsx_file = Path(xlsx_path).resolve()
+    if not xlsx_file.is_file():
+        raise FileNotFoundError(f"Meteorological Excel file not found: {xlsx_file}")
+
+    try:
+        df = pd.read_excel(xlsx_file, engine="openpyxl")
+    except Exception as exc:
+        rep = MetQAQCReport(is_valid=False, total_rows=0)
+        rep.findings.append(
+            MetQAQCFinding(
+                severity="FATAL",
+                excel_row=None,
+                column="File",
+                value=str(xlsx_file.name),
+                message=f"Failed to open/read Excel file: {exc}",
+            )
+        )
+        return rep
+
+    if df.empty:
+        rep = MetQAQCReport(is_valid=False, total_rows=0)
+        rep.findings.append(
+            MetQAQCFinding(
+                severity="FATAL",
+                excel_row=None,
+                column="File",
+                value="Empty",
+                message="Excel spreadsheet contains no data rows.",
+            )
+        )
+        return rep
+
+    matched_cols: Dict[str, str] = {}
+    missing_cols: List[str] = []
+    for key in ("datetime", "wd", "ws", "temp_c", "rh", "cloud"):
+        col = _resolve_column(df.columns.tolist(), key)
+        if col is not None:
+            matched_cols[key] = col
+        else:
+            missing_cols.append(key)
+
+    if missing_cols:
+        rep = MetQAQCReport(is_valid=False, total_rows=len(df))
+        avail = ", ".join(f"'{c}'" for c in df.columns)
+        for m in missing_cols:
+            rep.findings.append(
+                MetQAQCFinding(
+                    severity="FATAL",
+                    excel_row=1,
+                    column=m,
+                    value="Missing",
+                    message=f"Column for '{m}' could not be identified among available headers: [{avail}].",
+                )
+            )
+        return rep
+
+    _, report = validate_and_clean_met_dataframe(df, matched_cols)
+    return report
 
 
 def excel_to_sfc_pfl(
@@ -43,7 +644,7 @@ def excel_to_sfc_pfl(
     lon: float,
     site_name: str = "SITE",
 ) -> Tuple[Path, Path]:
-    """Convert an Excel meteorological file to AERMOD .sfc and .pfl files.
+    """Convert an Excel meteorological file to AERMOD .sfc and .pfl files with QA/QC validation.
 
     Expected columns in Excel file (case-insensitive matching):
     - datetime: Date and time timestamps
@@ -61,11 +662,13 @@ def excel_to_sfc_pfl(
         site_name: Station/site name identifier (up to 8 alphanumeric chars).
 
     Returns:
-        Tuple of (sfc_path, pfl_path) as pathlib.Path objects.
+        MetConversionTuple of (sfc_path, pfl_path) which unpacks as a 2-tuple,
+        and has an attached .report attribute containing the full MetQAQCReport.
 
     Raises:
         FileNotFoundError: If xlsx_path does not exist.
-        ValueError: If required columns cannot be found or data is empty.
+        MetValidationError (subclass of ValueError): If required columns are missing
+            or fatal physical errors exist in the dataset.
     """
     xlsx_file = Path(xlsx_path).resolve()
     if not xlsx_file.is_file():
@@ -74,10 +677,8 @@ def excel_to_sfc_pfl(
     out_directory = Path(out_dir).resolve()
     out_directory.mkdir(parents=True, exist_ok=True)
 
-    # Sanitize site identifier
     clean_site = "".join(c for c in str(site_name) if c.isalnum() or c == "_")[:8].upper() or "SITE"
 
-    # Read Excel via pandas + openpyxl engine
     try:
         df = pd.read_excel(xlsx_file, engine="openpyxl")
     except Exception as exc:
@@ -99,116 +700,98 @@ def excel_to_sfc_pfl(
     if missing_cols:
         avail = ", ".join(f"'{c}'" for c in df.columns)
         missing_str = ", ".join(f"'{m}'" for m in missing_cols)
-        raise ValueError(
-            f"Missing required meteorological column(s): {missing_str}. "
-            f"Available columns in Excel: [{avail}]. "
-            f"Required parameters: datetime, wd (wind direction), ws (wind speed), "
-            f"temp_c (temp Celsius), rh (relative humidity), cloud (cloud cover)."
+        rep = MetQAQCReport(is_valid=False, total_rows=len(df))
+        for m in missing_cols:
+            rep.findings.append(
+                MetQAQCFinding(
+                    severity="FATAL",
+                    excel_row=1,
+                    column=m,
+                    value="Missing",
+                    message=f"Missing column '{m}'. Available: [{avail}].",
+                )
+            )
+        raise MetValidationError(
+            f"Missing required meteorological column(s): {missing_str}. Available headers: [{avail}].",
+            report=rep,
         )
 
-    # 1. Parse Datetime & Hour (AERMOD 1-24 convention)
-    dt_col = matched_cols["datetime"]
-    try:
-        dt_series = pd.to_datetime(df[dt_col])
-    except Exception as exc:
-        raise ValueError(f"Could not parse '{dt_col}' as datetime: {exc}") from exc
+    # Perform comprehensive QA/QC Audit
+    clean_df, report = validate_and_clean_met_dataframe(df, matched_cols)
 
+    # If any FATAL errors exist, abort conversion and point specifically to the errors
+    if not report.is_valid:
+        n_fatal = len(report.fatal_errors)
+        err_msg = (
+            f"Meteorological validation failed with {n_fatal} FATAL error(s). "
+            f"Please correct the data in '{xlsx_file.name}'."
+        )
+        raise MetValidationError(err_msg, report=report)
+
+    # 1. Parse Datetime & Hour (AERMOD 1-24 convention)
+    dt_series = pd.Series(clean_df["_clean_dt"])
     years = dt_series.dt.year.to_numpy()
     months = dt_series.dt.month.to_numpy()
     days = dt_series.dt.day.to_numpy()
-    # Support day_of_year (pandas >= 2.2/3.0) with fallback to dayofyear
     if hasattr(dt_series.dt, "day_of_year"):
         jdays = dt_series.dt.day_of_year.to_numpy()
     else:
         jdays = dt_series.dt.dayofyear.to_numpy()
-    raw_hours = dt_series.dt.hour.to_numpy()  # 0..23
+    raw_hours = dt_series.dt.hour.to_numpy()
 
     # Check if a dedicated 'hour' column with 1-24 already exists
     hour_col = _resolve_column(df.columns.tolist(), "hour")
     if hour_col and df[hour_col].min() >= 1 and df[hour_col].max() <= 24:
         hours = df[hour_col].astype(int).to_numpy()
     else:
-        # Convert standard 0-23 hours to AERMOD 1-24 ending-hour convention
-        # Hour 0 (00:00) represents the 1st hour ending (or 24 of previous, but
-        # for a continuous local run, 0 -> 1, 23 -> 24 aligns the observations)
         hours = raw_hours + 1
 
     # 2. Temperature in Celsius and Kelvin
-    t_c = pd.to_numeric(df[matched_cols["temp_c"]], errors="coerce").to_numpy(dtype=float)
-    if np.isnan(t_c).any():
-        # Fill missing temperatures with series mean or standard 20°C
-        mean_t = np.nanmean(t_c) if not np.isnan(t_c).all() else 20.0
-        t_c = np.nan_to_num(t_c, nan=mean_t)
+    t_c = clean_df["_clean_temp"].to_numpy(dtype=float)
     temp_k = t_c + 273.15
 
     # 3. Wind speed: clip calm wind speed to minimum 0.5 m/s
-    ws = pd.to_numeric(df[matched_cols["ws"]], errors="coerce").to_numpy(dtype=float)
-    if np.isnan(ws).any():
-        mean_ws = np.nanmean(ws) if not np.isnan(ws).all() else 2.5
-        ws = np.nan_to_num(ws, nan=mean_ws)
-    ws = np.clip(ws, 0.5, 50.0)
+    ws = np.clip(clean_df["_clean_ws"].to_numpy(dtype=float), 0.5, 50.0)
 
     # 4. Wind direction: handle wd % 360, zero converted to 360
-    wd = pd.to_numeric(df[matched_cols["wd"]], errors="coerce").to_numpy(dtype=float)
-    if np.isnan(wd).any():
-        wd = np.nan_to_num(wd, nan=270.0)
-    wd = wd % 360.0
+    wd = clean_df["_clean_wd"].to_numpy(dtype=float) % 360.0
     wd = np.where(wd == 0.0, 360.0, wd)
 
-    # 5. Cloud cover: safely default missing, handle 0-10 or 0-100%
-    cloud_raw = pd.to_numeric(df[matched_cols["cloud"]], errors="coerce").to_numpy(dtype=float)
-    cloud_raw = np.nan_to_num(cloud_raw, nan=0.0)
+    # 5. Cloud cover: convert to tenths 0-10
+    cloud_raw = clean_df["_clean_cloud"].to_numpy(dtype=float)
     if np.nanmax(cloud_raw) > 10.0:
-        # Assumed percentage 0-100% -> convert to tenths 0-10
         ccvr = np.clip(np.round(cloud_raw / 10.0), 0, 10).astype(int)
     else:
         ccvr = np.clip(np.round(cloud_raw), 0, 10).astype(int)
 
-    # 6. Relative humidity: safely default missing to 50%
-    rh = pd.to_numeric(df[matched_cols["rh"]], errors="coerce").to_numpy(dtype=float)
-    rh = np.nan_to_num(rh, nan=50.0)
-    rh = np.clip(rh, 0.0, 100.0)
+    # 6. Relative humidity
+    rh = np.clip(clean_df["_clean_rh"].to_numpy(dtype=float), 0.0, 100.0)
 
     # =========================================================================
-    # Boundary Layer Parameters (Screening / Testing Defaults)
-    #
-    # NOTE: The formulas below generate valid physical screening approximations
-    # for sensible heat flux, friction velocity, mixing heights, and Monin-Obukhov
-    # length. In regulatory mode, AERMET with upper-air soundings should be used.
-    # Hook for future AERMET ONSITE format export is provided below.
+    # Boundary Layer Parameters (Screening Defaults)
     # =========================================================================
     n_rows = len(df)
-    z0 = 0.1000  # Surface roughness length (m) - mixed rural/suburban
+    z0 = 0.1000
     albedo = 0.20
     bowen = 1.00
-    zref_wind = 10.0  # Anemometer measurement height (m)
-    zref_temp = 2.0   # Temperature sensor height (m)
+    zref_wind = 10.0
+    zref_temp = 2.0
     von_karman = 0.40
     g = 9.81
-    rho_cp = 1205.0   # Density * specific heat capacity of air (J / m^3 / K)
+    rho_cp = 1205.0
 
-    # Neutral log-profile estimate for friction velocity u*
-    ln_z_ratio = math.log(zref_wind / z0)  # ln(10 / 0.1) ~ 4.605
+    ln_z_ratio = math.log(zref_wind / z0)
     ustar = np.clip((von_karman * ws) / ln_z_ratio, 0.10, 3.0)
 
-    # Daytime vs Nighttime classification: daytime between 07:00 and 18:00
     is_day = (hours >= 7) & (hours <= 18)
-
-    # Sensible heat flux H (W/m^2)
-    # Daytime: Solar driven, modulated by cloud cover (75 to 150 W/m^2)
-    # Nighttime: Radiative cooling loss (-15 W/m^2)
     h_flux = np.where(is_day, 150.0 * (1.0 - 0.05 * ccvr), -15.0)
 
-    # Monin-Obukhov length L (m): L = - (rho * cp * T * u*^3) / (k * g * H)
     l_m = np.zeros(n_rows, dtype=float)
     denom = von_karman * g * h_flux
     valid_denom = np.abs(denom) > 1e-4
     l_m[valid_denom] = - (rho_cp * temp_k[valid_denom] * (ustar[valid_denom] ** 3)) / denom[valid_denom]
-    # Bound daytime (unstable, negative) and nighttime (stable, positive)
     l_m = np.where(is_day, np.clip(l_m, -500.0, -10.0), np.clip(l_m, 10.0, 500.0))
 
-    # Convective mixing height Zic (m) & Convective velocity scale w* (m/s)
-    # Nighttime values: AERMOD flag -999. for Zic, -9.000 for w*, -9.000 for VPTG
     zic = np.where(is_day, 1000.0, -999.0)
     safe_zic = np.where(is_day, 1000.0, 0.0)
     safe_flux = np.where(is_day, np.maximum(h_flux, 0.0), 0.0)
@@ -216,16 +799,12 @@ def excel_to_sfc_pfl(
     wstar = np.where(is_day, wstar_calc, -9.000)
     vptg = np.where(is_day, 0.020, -9.000)
 
-    # Mechanical mixing height Zim (m): Venkatram screening formula Zim ~ 2400 * u*^1.5
     zim = np.clip(2400.0 * (ustar ** 1.5), 200.0, 1500.0)
 
-    # Output file paths
     sfc_path = out_directory / f"{site_name.lower()}.sfc"
     pfl_path = out_directory / f"{site_name.lower()}.pfl"
 
-    # =========================================================================
-    # Write .sfc file (AERMET surface meteorology)
-    # =========================================================================
+    # Write .sfc file
     lat_card = "N" if lat >= 0 else "S"
     lon_card = "E" if lon >= 0 else "W"
     sfc_header = (
@@ -266,9 +845,7 @@ def excel_to_sfc_pfl(
 
     sfc_path.write_text("".join(sfc_lines), encoding="ascii")
 
-    # =========================================================================
-    # Write .pfl file (AERMET profile meteorology)
-    # =========================================================================
+    # Write .pfl file
     pfl_lines = []
     for i in range(n_rows):
         yr_2d = int(years[i] % 100)
@@ -279,7 +856,6 @@ def excel_to_sfc_pfl(
         ws_val = float(ws[i])
         tc_val = float(t_c[i])
 
-        # Profile format: Year Month Day Hour Height TopFlag WindDir WindSpeed TempC SigmaTheta SigmaW
         pfl_line = (
             f"{yr_2d:02d} {mo:02d} {dy:02d} {hr:02d}  "
             f"{zref_wind:5.1f} 1 {wd_val:6.1f} {ws_val:6.2f} {tc_val:6.2f} -99.0 -99.0\n"
@@ -288,24 +864,12 @@ def excel_to_sfc_pfl(
 
     pfl_path.write_text("".join(pfl_lines), encoding="ascii")
 
-    return sfc_path, pfl_path
+    return MetConversionTuple(sfc_path, pfl_path, report=report)
 
 
 def export_aermet_onsite_format(df: pd.DataFrame, out_path: Union[str, Path]) -> Path:
-    """Hook for future AERMET ONSITE meteorological format export.
-
-    Formats the dataset to AERMET ONSITE pathway specifications
-    for multi-level met towers or full Stage 1-3 AERMET processing.
-
-    Args:
-        df: Input DataFrame with meteorological parameters.
-        out_path: Target path for the onsite ASCII file.
-
-    Returns:
-        Path to the exported onsite file.
-    """
+    """Hook for future AERMET ONSITE meteorological format export."""
     out_file = Path(out_path).resolve()
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    # Placeholder hook for future full AERMET Stage 1-3 ingestion
     df.to_csv(out_file, sep=" ", index=False)
     return out_file

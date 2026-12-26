@@ -121,17 +121,66 @@ class AermodDockWidget(QDockWidget):
 
         layout.addWidget(grp_input)
 
+        h_btn_layout = QHBoxLayout()
+        self.btn_validate_met = QPushButton("Audit / Validate Excel")
+        self.btn_validate_met.setStyleSheet("padding: 6px;")
+        self.btn_validate_met.setToolTip("Inspect Excel for missing values, sentinels (-999), and physical bounds before running.")
+        self.btn_validate_met.clicked.connect(self._on_validate_met_clicked)
+        h_btn_layout.addWidget(self.btn_validate_met)
+
         self.btn_gen_met = QPushButton("Generate SFC & PFL")
-        self.btn_gen_met.setStyleSheet("font-weight: bold; padding: 6px;")
+        self.btn_gen_met.setStyleSheet("font-weight: bold; padding: 6px; background-color: #2e7d32; color: white;")
         self.btn_gen_met.clicked.connect(self._on_generate_met_clicked)
-        layout.addWidget(self.btn_gen_met)
+        h_btn_layout.addWidget(self.btn_gen_met)
+
+        layout.addLayout(h_btn_layout)
 
         self.txt_met_log = QTextEdit()
         self.txt_met_log.setReadOnly(True)
-        self.txt_met_log.setPlaceholderText("Meteorological conversion logs will appear here...")
+        self.txt_met_log.setFontFamily("Consolas")
+        self.txt_met_log.setPlaceholderText("Meteorological QA/QC audit logs and error pointers will appear here...")
         layout.addWidget(self.txt_met_log)
 
+    def _on_validate_met_clicked(self):
+        """Run standalone QA/QC audit on meteorological Excel file and display findings."""
+        from .core.met_converter import validate_met_excel
+        xlsx_path = self.fw_excel.filePath().strip()
+        if not xlsx_path or not os.path.isfile(xlsx_path):
+            QMessageBox.warning(self, "Invalid Input", "Please select a valid meteorological Excel file (.xlsx).")
+            return
+
+        self.txt_met_log.clear()
+        self.txt_met_log.append(f"Running Meteorological QA/QC Audit: {Path(xlsx_path).name}...\n")
+        try:
+            report = validate_met_excel(xlsx_path)
+            self.txt_met_log.append(report.summary_text())
+
+            if not report.is_valid:
+                QMessageBox.warning(
+                    self,
+                    "Met Data Issues Detected",
+                    f"Found {len(report.fatal_errors)} fatal error(s) and {len(report.warnings)} warning(s).\n\n"
+                    f"Check the log panel below for exact Excel row numbers and recommendations.",
+                )
+            elif report.warnings:
+                QMessageBox.information(
+                    self,
+                    "Met Data Audit Complete",
+                    f"Data is physically valid for AERMOD with {len(report.warnings)} warning(s) or auto-corrections.\n"
+                    f"See log panel for details.",
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    "Met Data Audit Passed",
+                    f"Clean dataset! All {report.total_rows} hourly records passed physical validity checks.",
+                )
+        except Exception as exc:
+            self.txt_met_log.append(f"ERROR: {exc}")
+            QMessageBox.critical(self, "Audit Error", str(exc))
+
     def _on_generate_met_clicked(self):
+        from .core.met_converter import MetValidationError
         xlsx_path = self.fw_excel.filePath().strip()
         out_folder = self.fw_met_out.filePath().strip()
         lat = self.spin_lat.value()
@@ -144,28 +193,46 @@ class AermodDockWidget(QDockWidget):
             QMessageBox.warning(self, "Invalid Folder", "Please choose an output folder for .sfc and .pfl files.")
             return
 
+        self.txt_met_log.clear()
         try:
-            self.txt_met_log.append(f"Starting met conversion: {xlsx_path}...")
-            sfc_file, pfl_file = excel_to_sfc_pfl(
+            self.txt_met_log.append(f"Starting met conversion: {Path(xlsx_path).name}...")
+            result = excel_to_sfc_pfl(
                 xlsx_path=xlsx_path,
                 out_dir=out_folder,
                 lat=lat,
                 lon=lon,
                 site_name="SITE",
             )
+            sfc_file = result[0]
+            pfl_file = result[1]
+            report = getattr(result, "report", None)
+
+            if report:
+                self.txt_met_log.append(report.summary_text() + "\n")
+
             msg = (
-                f"Conversion Complete!\n"
-                f"- Surface file: {sfc_file}\n"
-                f"- Profile file: {pfl_file}\n"
-                f"Auto-populating paths in Tab 3 (DEM & Run)..."
+                f"✅ Conversion Complete!\n"
+                f"- Surface file (.sfc): {sfc_file}\n"
+                f"- Profile file (.pfl): {pfl_file}\n"
+                f"Auto-populated paths into Tab 3 (DEM & Run)."
             )
             self.txt_met_log.append(msg)
             # Auto-fill Tab 3 pickers
             self.fw_sfc.setFilePath(str(sfc_file))
             self.fw_pfl.setFilePath(str(pfl_file))
             self.tabs.setCurrentIndex(1)  # Advance to Sources tab
+
+        except MetValidationError as mve:
+            self.txt_met_log.append(mve.report.summary_text())
+            QMessageBox.critical(
+                self,
+                "Meteorological Data Error",
+                f"AERMOD conversion halted: Found {len(mve.errors)} fatal error(s) in Excel.\n\n"
+                f"The log panel below highlights the EXACT Excel row numbers, invalid values, "
+                f"and instructions to resolve them.",
+            )
         except Exception as exc:
-            self.txt_met_log.append(f"ERROR: {exc}")
+            self.txt_met_log.append(f"\nERROR: {exc}")
             QMessageBox.critical(self, "Met Conversion Error", str(exc))
 
     # =========================================================================
