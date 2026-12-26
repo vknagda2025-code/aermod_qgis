@@ -1,12 +1,17 @@
-"""Pure Python AERMOD Pipeline Runner.
+"""Pure Python AERMOD Pipeline Runner with Priority 1 Enhancements.
 
-Handles:
-- Transforming source dictionaries/GeoJSON into pyaermod source objects
-- Generating validated 5-pathway AERMOD input decks (aermod.inp)
-- Handling DEM elevation processing / AERMAP or falling back cleanly to FLAT terrain
-- Executing aermod.exe / aermap.exe via subprocess
-- Inspecting aermod.out for FATAL error messages
-- Parsing .PLT output into results.csv and contours.geojson (via matplotlib contourf cs.allsegs)
+Key Capabilities:
+1. Pre-Run Validation & Readable Error Checks:
+   - Catches missing heights, negative emission rates, zero diameters, bad met paths
+     via pyaermod Validator BEFORE invoking aermod.exe.
+   - Extracts ONLY FATAL and WARNING messages from aermod.out / aermod.err.
+2. Source Groups (SRCGROUP) & Per-Group Contours:
+   - Tags sources by group (e.g. MINING, HAUL_ROAD, CHP, ALL).
+   - Generates SRCGROUP and per-group PLOTFILE lines in aermod.inp.
+   - Parses each group's .PLT into separate results_<GRP>.csv and contours_<GRP>.geojson.
+3. Multi-Pollutant Runs (Multi-Chem):
+   - Executes batch runs for PM10, PM2.5, SO2, NOx from the same geometry.
+   - Segregates runs cleanly into subdirectories without duplicating QGIS projects.
 
 CRITICAL: Pure Python module - DO NOT IMPORT qgis.core or PyQt.
 """
@@ -15,12 +20,13 @@ import csv
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import matplotlib
-matplotlib.use("Agg")  # Non-interactive backend for headless execution
+matplotlib.use("Agg")  # Headless non-GUI backend
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -37,7 +43,9 @@ from pyaermod import (
     OutputPathway,
     PointSource,
     ReceptorPathway,
+    SourceGroupDefinition,
     SourcePathway,
+    Validator,
 )
 
 from .schema import validate_attributes
@@ -55,15 +63,65 @@ def _extract_crs_name(sources_data: Any) -> str:
     return "EPSG:32633"
 
 
-def _normalize_sources(sources_data: Any) -> Tuple[List[Any], Tuple[float, float, float, float]]:
+POLLUTANT_MAP: Dict[str, str] = {
+    "PM10": "PM10",
+    "PM2.5": "PM25",
+    "PM25": "PM25",
+    "SO2": "SO2",
+    "NOX": "NO2",
+    "NO2": "NO2",
+    "CO": "CO",
+    "O3": "O3",
+    "LEAD": "OTHER",
+}
+
+
+def clean_pollutant_id(pollutant: str) -> str:
+    """Normalize pollutant identifier to AERMOD standard (e.g. PM2.5 -> PM25, NOx -> NO2)."""
+    p_up = str(pollutant).strip().upper()
+    if p_up in POLLUTANT_MAP:
+        return POLLUTANT_MAP[p_up]
+    cleaned = p_up.replace(".", "")
+    if cleaned in ("PM10", "PM25", "SO2", "NO2", "CO", "O3"):
+        return cleaned
+    return "OTHER"
+
+
+def _extract_source_groups(group_raw: Any) -> List[str]:
+    """Parse comma/semicolon-separated group tags, defaulting to ['ALL'].
+    Enforces EPA AERMOD 8-character limit for group tags.
+    """
+    if not group_raw or pd.isna(group_raw):
+        return ["ALL"]
+    raw_tags = [g.strip().upper() for g in re.split(r"[,;]+", str(group_raw)) if g.strip()]
+    tags: List[str] = []
+    for t in raw_tags:
+        cleaned = re.sub(r"[^A-Z0-9_]", "", t)[:8]
+        if cleaned and cleaned not in tags:
+            tags.append(cleaned)
+    if "ALL" not in tags:
+        tags.append("ALL")
+    return tags or ["ALL"]
+
+
+def _normalize_sources(
+    sources_data: Any,
+) -> Tuple[List[Any], Tuple[float, float, float, float], Dict[str, List[str]]]:
     """Convert input sources dictionary or GeoJSON FeatureCollection to pyaermod sources.
 
     Returns:
-        Tuple of (list_of_pyaermod_sources, (min_x, min_y, max_x, max_y))
+        Tuple of (list_of_pyaermod_sources, (min_x, min_y, max_x, max_y), group_mapping)
+        where group_mapping maps group_name -> list_of_member_source_ids.
     """
     pyaermod_sources: List[Any] = []
     all_x: List[float] = []
     all_y: List[float] = []
+    group_mapping: Dict[str, List[str]] = {}
+
+    def _register_groups(source_id: str, grp_field: Any):
+        groups = _extract_source_groups(grp_field)
+        for g in groups:
+            group_mapping.setdefault(g, []).append(source_id)
 
     # Case 1: Standard GeoJSON FeatureCollection
     if isinstance(sources_data, dict) and sources_data.get("type") == "FeatureCollection":
@@ -87,6 +145,7 @@ def _normalize_sources(sources_data: Any) -> Tuple[List[Any], Tuple[float, float
 
             attrs = validate_attributes(stype, props, prefix_id=f"{stype}_{idx+1}")
             sid = attrs["source_id"]
+            _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
 
             if stype == "POINT" and gtype == "Point" and len(coords) >= 2:
                 x, y = float(coords[0]), float(coords[1])
@@ -107,7 +166,6 @@ def _normalize_sources(sources_data: Any) -> Tuple[List[Any], Tuple[float, float
                 )
 
             elif stype == "LINE" and len(coords) >= 2:
-                # Use start and end coordinate of the LineString
                 pts = coords if gtype == "LineString" else coords[0]
                 x_start, y_start = float(pts[0][0]), float(pts[0][1])
                 x_end, y_end = float(pts[-1][0]), float(pts[-1][1])
@@ -130,7 +188,6 @@ def _normalize_sources(sources_data: Any) -> Tuple[List[Any], Tuple[float, float
 
             elif stype == "AREAPOLY" and gtype == "Polygon" and coords:
                 ring = coords[0]
-                # Strip duplicate closing coordinate if present
                 verts = [(float(pt[0]), float(pt[1])) for pt in ring]
                 if len(verts) > 3 and verts[0] == verts[-1]:
                     verts = verts[:-1]
@@ -193,10 +250,11 @@ def _normalize_sources(sources_data: Any) -> Tuple[List[Any], Tuple[float, float
             for idx, item in enumerate(items):
                 attrs = validate_attributes(stype, item, prefix_id=f"{stype}_{idx+1}")
                 sid = attrs["source_id"]
+                _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
 
                 if stype == "POINT":
-                    x = float(item.get("x", 0.0))
-                    y = float(item.get("y", 0.0))
+                    x = float(item.get("x", item.get("easting", 0.0)))
+                    y = float(item.get("y", item.get("northing", 0.0)))
                     all_x.append(x)
                     all_y.append(y)
                     pyaermod_sources.append(
@@ -237,7 +295,11 @@ def _normalize_sources(sources_data: Any) -> Tuple[List[Any], Tuple[float, float
 
                 elif stype == "AREAPOLY":
                     verts_raw = item.get("vertices", [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)])
-                    verts = [(float(pt[0]), float(pt[1])) for pt in verts_raw]
+                    if isinstance(verts_raw, str):
+                        from .source_excel import _parse_vertices
+                        verts = _parse_vertices(verts_raw)
+                    else:
+                        verts = [(float(pt[0]), float(pt[1])) for pt in verts_raw]
                     if len(verts) > 3 and verts[0] == verts[-1]:
                         verts = verts[:-1]
                     for vx, vy in verts:
@@ -255,10 +317,10 @@ def _normalize_sources(sources_data: Any) -> Tuple[List[Any], Tuple[float, float
                     )
 
                 elif stype == "OPENPIT":
-                    x = float(item.get("x", 0.0))
-                    y = float(item.get("y", 0.0))
-                    x_dim = float(item.get("x_dimension", 100.0))
-                    y_dim = float(item.get("y_dimension", 100.0))
+                    x = float(item.get("x", item.get("easting", 0.0)))
+                    y = float(item.get("y", item.get("northing", 0.0)))
+                    x_dim = float(item.get("x_dimension", item.get("x_dim", 100.0)))
+                    y_dim = float(item.get("y_dimension", item.get("y_dim", 100.0)))
                     depth = attrs["pit_depth"]
                     vol = x_dim * y_dim * depth
                     all_x.append(x)
@@ -279,15 +341,103 @@ def _normalize_sources(sources_data: Any) -> Tuple[List[Any], Tuple[float, float
                     )
 
     if not pyaermod_sources:
-        # Provide a default nominal point source if empty
         pyaermod_sources.append(
             PointSource("DEFAULT_POINT", 500000.0, 4000000.0, emission_rate=1.0, stack_height=10.0, stack_diameter=1.0)
         )
         all_x.append(500000.0)
         all_y.append(4000000.0)
+        group_mapping["ALL"] = ["DEFAULT_POINT"]
 
     bbox = (min(all_x), min(all_y), max(all_x), max(all_y))
-    return pyaermod_sources, bbox
+    return pyaermod_sources, bbox, group_mapping
+
+
+def validate_aermod_pre_run(
+    sources_data: Any,
+    sfc_path: Optional[Union[str, Path]] = None,
+    pfl_path: Optional[Union[str, Path]] = None,
+    pollutant: str = "PM10",
+    avg_time: Union[int, str] = 24,
+) -> Tuple[bool, List[str], List[str]]:
+    """Perform pre-run validation checks on model inputs before invoking aermod.exe.
+
+    Checks:
+    - Non-positive or missing stack release heights (release_h <= 0)
+    - Negative emission rates (emis_rate < 0)
+    - Non-positive stack inside diameters (diam_m <= 0)
+    - Invalid surface (.sfc) or profile (.pfl) file paths
+    - pyaermod Project Validator rules
+
+    Returns:
+        Tuple of (is_valid: bool, errors: List[str], warnings: List[str])
+    """
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    # 1. File checks
+    if sfc_path is not None:
+        sfc_file = Path(sfc_path).resolve()
+        if not sfc_file.is_file():
+            errors.append(f"Surface met file (.sfc) not found: {sfc_path}")
+        elif sfc_file.stat().st_size == 0:
+            errors.append(f"Surface met file (.sfc) is empty (0 bytes): {sfc_path}")
+
+    if pfl_path is not None:
+        pfl_file = Path(pfl_path).resolve()
+        if not pfl_file.is_file():
+            errors.append(f"Profile met file (.pfl) not found: {pfl_path}")
+        elif pfl_file.stat().st_size == 0:
+            errors.append(f"Profile met file (.pfl) is empty (0 bytes): {pfl_path}")
+
+    # 2. Source parameter checks
+    pyaermod_sources, bbox, _ = _normalize_sources(sources_data)
+
+    for src in pyaermod_sources:
+        sid = src.source_id
+        rate = getattr(src, "emission_rate", 0.0)
+        if rate < 0:
+            errors.append(f"Source '{sid}': Emission rate cannot be negative ({rate} g/s).")
+
+        if isinstance(src, PointSource):
+            h = src.stack_height
+            d = src.stack_diameter
+            if h <= 0:
+                errors.append(f"Point Source '{sid}': Stack release height must be > 0 m (got {h} m).")
+            if d <= 0:
+                errors.append(f"Point Source '{sid}': Stack inside diameter must be > 0 m (got {d} m).")
+            elif d < 0.01:
+                warnings.append(f"Point Source '{sid}': Stack diameter ({d} m) is unusually small (< 0.01 m).")
+
+        elif isinstance(src, LineSource):
+            w = getattr(src, "initial_lateral_dimension", 1.0)
+            if w <= 0:
+                errors.append(f"Line Source '{sid}': Initial lateral dimension must be > 0 m.")
+
+    # 3. pyaermod built-in validator
+    try:
+        pol_id = clean_pollutant_id(pollutant)
+        cp = ControlPathway("Validation Check", pollutant_id=pol_id, averaging_periods=[str(avg_time)], regulatory_default=False)
+        sp = SourcePathway(sources=pyaermod_sources)
+        rp = ReceptorPathway(cartesian_grids=[CartesianGrid("VGRID", bbox[0], 2, 100, bbox[1], 2, 100)])
+        mp = MeteorologyPathway("dummy.sfc", "dummy.pfl")
+        op = OutputPathway()
+        proj = AERMODProject(control=cp, sources=sp, receptors=rp, meteorology=mp, output=op)
+
+        val_result = Validator.validate(proj)
+        if not val_result.is_valid:
+            for err in val_result.errors:
+                msg = str(err).strip()
+                if msg and msg not in errors:
+                    errors.append(msg)
+        for w in val_result.warnings:
+            msg = str(w).strip()
+            if msg and msg not in warnings:
+                warnings.append(msg)
+    except Exception as exc:
+        warnings.append(f"Pre-run model check encountered: {exc}")
+
+    is_valid = len(errors) == 0
+    return is_valid, errors, warnings
 
 
 def generate_aermod_inp(
@@ -302,35 +452,20 @@ def generate_aermod_inp(
     regulatory_default: bool = False,
     title: str = "AERMOD Dispersion Run",
 ) -> str:
-    """Generate a validated 5-pathway AERMOD input (.inp) string using pyaermod.
+    """Generate a validated 5-pathway AERMOD input (.inp) string with Source Groups.
 
     Pathways generated:
     - CO: Control Pathway
-    - SO: Source Pathway
+    - SO: Source Pathway (with SRCGROUP definitions for each group tag)
     - RE: Receptor Pathway (Cartesian uniform grid)
     - ME: Meteorology Pathway
-    - OU: Output Pathway (Plotfile generation)
-
-    Args:
-        sources_data: Standard source dict or GeoJSON FeatureCollection.
-        sfc_filename: Surface meteorology filename.
-        pfl_filename: Profile meteorology filename.
-        pollutant: Pollutant identifier ('PM10', 'PM2.5', 'SO2', 'NOx', etc.).
-        avg_time: Averaging period ('1', '24', 'ANNUAL', etc.).
-        grid_spacing: Receptor grid cell size in meters.
-        grid_radius: Receptor grid extension beyond source bounding box in meters.
-        terrain_type: 'FLAT' or 'ELEVATED'.
-        regulatory_default: Whether to enforce strict EPA regulatory defaults.
-        title: Run title description.
-
-    Returns:
-        AERMOD .inp formatted text string.
+    - OU: Output Pathway (Separate PLOTFILE generated for each source group)
     """
-    pyaermod_sources, bbox = _normalize_sources(sources_data)
+    pyaermod_sources, bbox, group_mapping = _normalize_sources(sources_data)
     min_x, min_y, max_x, max_y = bbox
 
     # 1. Control Pathway
-    pollutant_clean = str(pollutant).upper().replace(".", "")
+    pollutant_clean = clean_pollutant_id(pollutant)
     avg_str = str(avg_time).upper()
     averaging_periods = [avg_str]
 
@@ -342,10 +477,17 @@ def generate_aermod_inp(
         regulatory_default=regulatory_default,
     )
 
-    # 2. Source Pathway
-    sp = SourcePathway(sources=pyaermod_sources)
+    # 2. Source Pathway (with SRCGROUP definitions)
+    group_defs: List[SourceGroupDefinition] = []
+    for grp_name, member_ids in sorted(group_mapping.items()):
+        if grp_name != "ALL" and member_ids:
+            # Unique member IDs
+            unique_ids = list(dict.fromkeys(member_ids))
+            group_defs.append(SourceGroupDefinition(grp_name, unique_ids))
 
-    # 3. Receptor Pathway: Cartesian Grid around source bounding box
+    sp = SourcePathway(sources=pyaermod_sources, group_definitions=group_defs)
+
+    # 3. Receptor Pathway
     x_init = min_x - grid_radius
     y_init = min_y - grid_radius
     x_span = (max_x + grid_radius) - x_init
@@ -374,45 +516,92 @@ def generate_aermod_inp(
         data_start_year=2024,
     )
 
-    # 5. Output Pathway
+    # 5. Output Pathway (Per-Group Plotfiles)
+    plot_file_groups: List[Tuple[str, str, str]] = []
+    for grp_name in sorted(group_mapping.keys()):
+        if grp_name != "ALL":
+            plot_file_groups.append((avg_str, grp_name, f"aermod_{grp_name}.plt"))
+
     op = OutputPathway(
-        plot_file="aermod.plt",
+        plot_file="aermod_ALL.plt",
         plot_file_averaging=avg_str,
         plot_file_rank="FIRST",
+        plot_file_groups=plot_file_groups,
     )
 
-    # Construct project and generate deck
+    # Construct project and write deck
     project = AERMODProject(control=cp, sources=sp, receptors=rp, meteorology=mp, output=op)
     return project.to_aermod_input()
 
 
-def check_aermod_out_for_errors(out_file: Union[str, Path]) -> Tuple[bool, List[str]]:
-    """Scan aermod.out file for FATAL errors and warnings.
+def extract_readable_aermod_errors(
+    out_dir: Union[str, Path],
+) -> Tuple[bool, List[str], List[str]]:
+    """Scan aermod.err and aermod.out to extract ONLY fatal and warning messages.
+
+    Avoids making users hunt through thousands of lines of output.
 
     Returns:
-        Tuple of (has_fatal_error, list_of_error_lines)
+        Tuple of (has_fatal_errors: bool, fatal_messages: List[str], warning_messages: List[str])
     """
-    path = Path(out_file)
-    if not path.is_file():
-        return False, []
+    directory = Path(out_dir).resolve()
+    fatal_lines: List[str] = []
+    warning_lines: List[str] = []
 
-    errors: List[str] = []
-    has_fatal = False
+    # 1. Check aermod.err first (most direct error listing)
+    err_file = directory / "aermod.err"
+    if err_file.is_file():
+        try:
+            with open(err_file, "r", encoding="latin-1", errors="replace") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("***"):
+                        continue
+                    if " E" in s or "ERROR" in s.upper():
+                        fatal_lines.append(s)
+                    elif " W" in s or "WARN" in s.upper():
+                        warning_lines.append(s)
+        except Exception:
+            pass
 
-    try:
-        with open(path, "r", encoding="latin-1", errors="replace") as f:
-            for line in f:
-                line_str = line.strip()
-                if "FATAL ERROR" in line_str or "*** FATAL" in line_str or " E" in line_str and "AERMOD" in line_str:
-                    has_fatal = True
-                    errors.append(line_str)
-                elif line_str.startswith("*   ERROR:"):
-                    has_fatal = True
-                    errors.append(line_str)
-    except Exception:
-        pass
+    # 2. Check aermod.out summary blocks
+    out_file = directory / "aermod.out"
+    if out_file.is_file():
+        try:
+            with open(out_file, "r", encoding="latin-1", errors="replace") as f:
+                content = f.read()
 
-    return has_fatal, errors[:20]
+            # Find Fatal Error section
+            fatal_match = re.search(
+                r"\*\*\* FATAL ERROR MESSAGES \*\*\*(.*?)(?=\*\*\*|\Z)", content, re.DOTALL | re.IGNORECASE
+            )
+            if fatal_match:
+                for line in fatal_match.group(1).splitlines():
+                    cleaned = line.strip()
+                    if cleaned and not cleaned.startswith("***") and cleaned not in fatal_lines:
+                        fatal_lines.append(cleaned)
+
+            # Find Warning section
+            warn_match = re.search(
+                r"\*\*\* WARNING MESSAGES \*\*\*(.*?)(?=\*\*\*|\Z)", content, re.DOTALL | re.IGNORECASE
+            )
+            if warn_match:
+                for line in warn_match.group(1).splitlines():
+                    cleaned = line.strip()
+                    if cleaned and not cleaned.startswith("***") and cleaned not in warning_lines:
+                        warning_lines.append(cleaned)
+
+            # Check general error lines
+            for line in content.splitlines():
+                if line.startswith("*   ERROR:"):
+                    msg = line.strip()
+                    if msg not in fatal_lines:
+                        fatal_lines.append(msg)
+        except Exception:
+            pass
+
+    has_fatal = len(fatal_lines) > 0
+    return has_fatal, fatal_lines, warning_lines
 
 
 def parse_plotfile_to_csv_and_geojson(
@@ -420,21 +609,9 @@ def parse_plotfile_to_csv_and_geojson(
     csv_out_path: Union[str, Path],
     geojson_out_path: Union[str, Path],
     crs_name: str = "EPSG:32633",
+    group_name: str = "ALL",
 ) -> Tuple[Path, Path]:
-    """Parse an AERMOD .PLT file into results.csv and contours.geojson.
-
-    Generates polygon contours using matplotlib.pyplot.contourf with cs.allsegs
-    for Matplotlib 3.8+ compatibility, preserving the CRS metadata.
-
-    Args:
-        plt_path: Input path to aermod.plt.
-        csv_out_path: Output path for results.csv.
-        geojson_out_path: Output path for contours.geojson.
-        crs_name: CRS code (e.g. 'EPSG:32633').
-
-    Returns:
-        Tuple of (csv_path, geojson_path).
-    """
+    """Parse an AERMOD .PLT file into results.csv and contours.geojson for a source group."""
     plt_file = Path(plt_path).resolve()
     csv_file = Path(csv_out_path).resolve()
     geojson_file = Path(geojson_out_path).resolve()
@@ -462,6 +639,7 @@ def parse_plotfile_to_csv_and_geojson(
                         "max_conc": conc,
                         "rank": rank,
                         "date": date_val,
+                        "group": group_name,
                     })
                 except (ValueError, IndexError):
                     continue
@@ -480,30 +658,22 @@ def parse_plotfile_to_csv_and_geojson(
     ys = np.sort(df["y"].unique())
 
     if len(xs) >= 2 and len(ys) >= 2:
-        # Pivot onto regular grid
         grid_df = df.pivot_table(index="y", columns="x", values="max_conc", aggfunc="max")
-        # Ensure row and col ordering matches sorted xs and ys
         grid_df = grid_df.reindex(index=ys, columns=xs)
-        Z = grid_df.to_numpy()
-        # Fill any missing values with 0.0
-        Z = np.nan_to_num(Z, nan=0.0)
+        Z = np.nan_to_num(grid_df.to_numpy(), nan=0.0)
         X, Y = np.meshgrid(xs, ys)
     else:
-        # Minimal fallback grid
         X, Y = np.meshgrid([0.0, 100.0], [0.0, 100.0])
         Z = np.zeros_like(X)
 
-    # Calculate contour levels
     min_z = float(np.min(Z))
     max_z = float(np.max(Z))
 
     fig, ax = plt.subplots(figsize=(6, 6))
     if max_z > min_z:
-        # 6-8 interval levels
         levels = np.linspace(min_z, max_z, 8)
         cs = ax.contourf(X, Y, Z, levels=levels)
     else:
-        # Constant field
         cs = ax.contourf(X, Y, Z, levels=[min_z - 1.0, min_z, min_z + 1.0])
 
     features: List[Dict[str, Any]] = []
@@ -517,7 +687,6 @@ def parse_plotfile_to_csv_and_geojson(
                 if len(seg) < 3:
                     continue
                 ring = seg.tolist()
-                # Ensure closed ring
                 if ring[0] != ring[-1]:
                     ring.append(ring[0])
                 if len(ring) < 4:
@@ -526,6 +695,7 @@ def parse_plotfile_to_csv_and_geojson(
                 feat = {
                     "type": "Feature",
                     "properties": {
+                        "group": group_name,
                         "level_min": round(low, 4),
                         "level_max": round(high, 4),
                         "level_label": f"{low:.2f} - {high:.2f}",
@@ -563,56 +733,78 @@ def run_aermod_pipeline(
     dem_path: Optional[Union[str, Path]],
     output_dir: Union[str, Path],
     bin_dir: Union[str, Path],
-    pollutant: str = "PM10",
+    pollutant: Union[str, List[str]] = "PM10",
     avg_time: Union[int, str] = 24,
     grid_spacing: float = 100.0,
     grid_radius: float = 1000.0,
 ) -> Dict[str, Any]:
-    """Execute the full AERMOD modeling pipeline.
+    """Execute AERMOD simulation with Pre-Run Validation & Per-Group Contours.
 
-    1. Validates source and met data.
-    2. Generates validated 5-pathway aermod.inp.
-    3. Handles optional DEM processing via aermap.exe or cleanly falls back to FLAT terrain.
-    4. Executes aermod.exe via subprocess.run inside output_dir with timeout.
-    5. Checks aermod.out for FATAL errors.
-    6. Parses aermod.plt into results.csv and contours.geojson.
-
-    Returns:
-        Status dict:
-        {
-            "ok": bool,
-            "out_file": str,
-            "csv_path": str,
-            "contours_path": str,
-            "inp_path": str,
-            "warnings": list[str],
-            "errors": list[str]
-        }
+    If pollutant is a list of strings (e.g. ['PM10', 'SO2']), automatically
+    delegates to run_multi_pollutant_pipeline.
     """
+    # Delegate multi-pollutant runs
+    if isinstance(pollutant, (list, tuple)):
+        if len(pollutant) > 1:
+            return run_multi_pollutant_pipeline(
+                sources_geojson_dict=sources_geojson_dict,
+                sfc_path=sfc_path,
+                pfl_path=pfl_path,
+                dem_path=dem_path,
+                output_dir=output_dir,
+                bin_dir=bin_dir,
+                pollutants=list(pollutant),
+                avg_time=avg_time,
+                grid_spacing=grid_spacing,
+                grid_radius=grid_radius,
+            )
+        elif len(pollutant) == 1:
+            pollutant = pollutant[0]
+        else:
+            pollutant = "PM10"
+
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     warnings: List[str] = []
     errors: List[str] = []
 
-    sfc_file = Path(sfc_path).resolve() if sfc_path else None
-    pfl_file = Path(pfl_path).resolve() if pfl_path else None
+    # =========================================================================
+    # 1. Pre-Run Validation (Before calling aermod.exe)
+    # =========================================================================
+    is_valid, pre_errors, pre_warnings = validate_aermod_pre_run(
+        sources_data=sources_geojson_dict,
+        sfc_path=sfc_path,
+        pfl_path=pfl_path,
+        pollutant=str(pollutant),
+        avg_time=avg_time,
+    )
+    warnings.extend(pre_warnings)
+    if not is_valid:
+        errors.extend(pre_errors)
+        return {
+            "ok": False,
+            "pre_run_validation_failed": True,
+            "out_file": str(out_dir / "aermod.out"),
+            "csv_path": str(out_dir / "results.csv"),
+            "contours_path": str(out_dir / "contours.geojson"),
+            "group_results": {},
+            "inp_path": str(out_dir / "aermod.inp"),
+            "warnings": warnings,
+            "errors": errors,
+        }
 
-    if not sfc_file or not sfc_file.is_file():
-        errors.append(f"Surface met file not found: {sfc_path}")
-    if not pfl_file or not pfl_file.is_file():
-        errors.append(f"Profile met file not found: {pfl_path}")
+    sfc_file = Path(sfc_path).resolve()
+    pfl_file = Path(pfl_path).resolve()
 
-    # Copy / stage meteorological files into output_dir
-    dest_sfc = out_dir / (sfc_file.name if sfc_file else "site.sfc")
-    dest_pfl = out_dir / (pfl_file.name if pfl_file else "site.pfl")
-
-    if sfc_file and sfc_file.is_file() and sfc_file != dest_sfc:
+    dest_sfc = out_dir / sfc_file.name
+    dest_pfl = out_dir / pfl_file.name
+    if sfc_file != dest_sfc:
         shutil.copy2(sfc_file, dest_sfc)
-    if pfl_file and pfl_file.is_file() and pfl_file != dest_pfl:
+    if pfl_file != dest_pfl:
         shutil.copy2(pfl_file, dest_pfl)
 
-    # DEM and AERMAP terrain handling
+    # DEM handling
     terrain_type = "FLAT"
     regulatory_default = False
     bin_directory = Path(bin_dir).resolve() if bin_dir else Path(".")
@@ -628,12 +820,9 @@ def run_aermod_pipeline(
         if not dem_file.is_file():
             warnings.append(f"DEM file '{dem_path}' does not exist; falling back to FLAT terrain.")
         elif aermap_bin is None:
-            warnings.append(
-                f"DEM specified but aermap.exe not found in '{bin_directory}'; falling back to FLAT terrain."
-            )
+            warnings.append(f"DEM specified but aermap.exe not found in '{bin_directory}'; falling back to FLAT terrain.")
         else:
-            # DEM and AERMAP executable available - terrain preprocessor hook
-            warnings.append(f"DEM '{dem_file.name}' detected with aermap; using ELEVATED terrain.")
+            warnings.append(f"DEM '{dem_file.name}' detected; using ELEVATED terrain.")
             terrain_type = "ELEVATED"
             regulatory_default = True
     else:
@@ -646,7 +835,7 @@ def run_aermod_pipeline(
             sources_data=sources_geojson_dict,
             sfc_filename=dest_sfc.name,
             pfl_filename=dest_pfl.name,
-            pollutant=pollutant,
+            pollutant=str(pollutant),
             avg_time=avg_time,
             grid_spacing=grid_spacing,
             grid_radius=grid_radius,
@@ -661,6 +850,7 @@ def run_aermod_pipeline(
             "out_file": str(out_dir / "aermod.out"),
             "csv_path": str(out_dir / "results.csv"),
             "contours_path": str(out_dir / "contours.geojson"),
+            "group_results": {},
             "inp_path": str(inp_path),
             "warnings": warnings,
             "errors": errors,
@@ -691,6 +881,7 @@ def run_aermod_pipeline(
             "out_file": str(out_file),
             "csv_path": str(csv_file),
             "contours_path": str(geojson_file),
+            "group_results": {},
             "inp_path": str(inp_path),
             "warnings": warnings,
             "errors": errors,
@@ -698,7 +889,7 @@ def run_aermod_pipeline(
 
     # Execute aermod.exe
     try:
-        proc = subprocess.run(
+        subprocess.run(
             [str(aermod_bin)],
             cwd=str(out_dir),
             capture_output=True,
@@ -712,6 +903,7 @@ def run_aermod_pipeline(
             "out_file": str(out_file),
             "csv_path": str(csv_file),
             "contours_path": str(geojson_file),
+            "group_results": {},
             "inp_path": str(inp_path),
             "warnings": warnings,
             "errors": errors,
@@ -723,13 +915,15 @@ def run_aermod_pipeline(
             "out_file": str(out_file),
             "csv_path": str(csv_file),
             "contours_path": str(geojson_file),
+            "group_results": {},
             "inp_path": str(inp_path),
             "warnings": warnings,
             "errors": errors,
         }
 
-    # Inspect aermod.out for FATAL errors
-    has_fatal, fatal_msgs = check_aermod_out_for_errors(out_file)
+    # Extract ONLY FATAL and WARNING lines from aermod.out / aermod.err
+    has_fatal, fatal_msgs, model_warnings = extract_readable_aermod_errors(out_dir)
+    warnings.extend(model_warnings)
     if has_fatal:
         errors.extend(fatal_msgs)
         return {
@@ -737,51 +931,151 @@ def run_aermod_pipeline(
             "out_file": str(out_file),
             "csv_path": str(csv_file),
             "contours_path": str(geojson_file),
+            "group_results": {},
             "inp_path": str(inp_path),
             "warnings": warnings,
             "errors": errors,
         }
 
-    # Parse .PLT output
-    plt_file = out_dir / "aermod.plt"
-    if not plt_file.is_file():
-        errors.append("aermod.exe finished but did not generate expected 'aermod.plt' output file.")
-        return {
-            "ok": False,
-            "out_file": str(out_file),
-            "csv_path": str(csv_file),
-            "contours_path": str(geojson_file),
-            "inp_path": str(inp_path),
-            "warnings": warnings,
-            "errors": errors,
-        }
-
+    # Parse .PLT outputs (including per-group plotfiles)
+    _, _, group_mapping = _normalize_sources(sources_geojson_dict)
     crs_name = _extract_crs_name(sources_geojson_dict)
-    try:
-        parse_plotfile_to_csv_and_geojson(
-            plt_path=plt_file,
-            csv_out_path=csv_file,
-            geojson_out_path=geojson_file,
-            crs_name=crs_name,
-        )
-    except Exception as exc:
-        errors.append(f"Failed to parse plotfile into CSV and GeoJSON: {exc}")
+    group_results: Dict[str, Dict[str, str]] = {}
+
+    # 1. Parse ALL group plotfile
+    plt_all = out_dir / "aermod_ALL.plt"
+    if not plt_all.is_file():
+        # Fallback to aermod.plt if renamed
+        plt_fallback = out_dir / "aermod.plt"
+        if plt_fallback.is_file():
+            plt_all = plt_fallback
+
+    if not plt_all.is_file():
+        errors.append("aermod.exe finished but did not generate expected 'aermod_ALL.plt' output file.")
         return {
             "ok": False,
             "out_file": str(out_file),
             "csv_path": str(csv_file),
             "contours_path": str(geojson_file),
+            "group_results": {},
             "inp_path": str(inp_path),
             "warnings": warnings,
             "errors": errors,
         }
+
+    parse_plotfile_to_csv_and_geojson(
+        plt_path=plt_all,
+        csv_out_path=csv_file,
+        geojson_out_path=geojson_file,
+        crs_name=crs_name,
+        group_name="ALL",
+    )
+    group_results["ALL"] = {
+        "csv_path": str(csv_file),
+        "contours_path": str(geojson_file),
+    }
+
+    # 2. Parse Per-Group Plotfiles
+    for grp in group_mapping.keys():
+        if grp == "ALL":
+            continue
+        plt_grp = out_dir / f"aermod_{grp}.plt"
+        if plt_grp.is_file():
+            grp_csv = out_dir / f"results_{grp}.csv"
+            grp_geojson = out_dir / f"contours_{grp}.geojson"
+            try:
+                parse_plotfile_to_csv_and_geojson(
+                    plt_path=plt_grp,
+                    csv_out_path=grp_csv,
+                    geojson_out_path=grp_geojson,
+                    crs_name=crs_name,
+                    group_name=grp,
+                )
+                group_results[grp] = {
+                    "csv_path": str(grp_csv),
+                    "contours_path": str(grp_geojson),
+                }
+            except Exception as exc:
+                warnings.append(f"Could not parse plotfile for group '{grp}': {exc}")
 
     return {
         "ok": True,
         "out_file": str(out_file),
         "csv_path": str(csv_file),
         "contours_path": str(geojson_file),
+        "group_results": group_results,
         "inp_path": str(inp_path),
         "warnings": warnings,
         "errors": errors,
+    }
+
+
+def run_multi_pollutant_pipeline(
+    sources_geojson_dict: Any,
+    sfc_path: Union[str, Path],
+    pfl_path: Union[str, Path],
+    dem_path: Optional[Union[str, Path]],
+    output_dir: Union[str, Path],
+    bin_dir: Union[str, Path],
+    pollutants: List[str] = ("PM10", "PM2.5", "SO2", "NOx"),
+    avg_time: Union[int, str] = 24,
+    grid_spacing: float = 100.0,
+    grid_radius: float = 1000.0,
+) -> Dict[str, Any]:
+    """Execute multi-pollutant (Multi-Chem) simulation runs in batch.
+
+    Executes a separate run in output_dir / <POLLUTANT> for each pollutant,
+    allowing PM10, PM2.5, SO2, and NOx to be evaluated from the same geometry.
+
+    Returns:
+        Consolidated batch dictionary:
+        {
+            "ok": bool,
+            "pollutants": List[str],
+            "runs": Dict[str, Dict[str, Any]],
+            "warnings": List[str],
+            "errors": List[str],
+        }
+    """
+    base_out = Path(output_dir).resolve()
+    base_out.mkdir(parents=True, exist_ok=True)
+
+    runs: Dict[str, Dict[str, Any]] = {}
+    all_warnings: List[str] = []
+    all_errors: List[str] = []
+
+    clean_pollutants = [p.strip().upper() for p in pollutants if p.strip()]
+    if not clean_pollutants:
+        clean_pollutants = ["PM10"]
+
+    for pol in clean_pollutants:
+        pol_out_dir = base_out / pol
+        pol_out_dir.mkdir(parents=True, exist_ok=True)
+
+        res = run_aermod_pipeline(
+            sources_geojson_dict=sources_geojson_dict,
+            sfc_path=sfc_path,
+            pfl_path=pfl_path,
+            dem_path=dem_path,
+            output_dir=pol_out_dir,
+            bin_dir=bin_dir,
+            pollutant=pol,
+            avg_time=avg_time,
+            grid_spacing=grid_spacing,
+            grid_radius=grid_radius,
+        )
+        runs[pol] = res
+        for w in res.get("warnings", []):
+            all_warnings.append(f"[{pol}] {w}")
+        for e in res.get("errors", []):
+            all_errors.append(f"[{pol}] {e}")
+
+    overall_ok = all(r.get("ok", False) for r in runs.values())
+
+    return {
+        "ok": overall_ok,
+        "pollutants": clean_pollutants,
+        "runs": runs,
+        "warnings": all_warnings,
+        "errors": all_errors,
     }

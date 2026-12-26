@@ -221,3 +221,102 @@ def export_qgis_layers_to_dict(project: Optional[Any] = None) -> Dict[str, Any]:
                 result["OPENPIT"].append(attrs)
 
     return result
+
+
+def import_sources_to_qgis_layers(
+    sources_dict: Dict[str, Any],
+    project: Optional[Any] = None,
+    iface: Optional[Any] = None,
+    clear_existing: bool = False,
+) -> Dict[str, int]:
+    """Import sources into QGIS layers from a standardized dictionary (e.g. from Excel).
+
+    Creates layers if absent, builds geometries, sets attributes, and adds features.
+
+    Args:
+        sources_dict: Standardized dictionary containing POINT, LINE, AREAPOLY, OPENPIT.
+        project: QgsProject instance (defaults to QgsProject.instance()).
+        iface: QgisInterface instance.
+        clear_existing: If True, removes existing features before importing.
+
+    Returns:
+        Dictionary mapping source types to number of features imported.
+    """
+    if not HAS_QGIS:
+        raise RuntimeError("QGIS libraries (qgis.core) are not available in this environment.")
+
+    from qgis.core import QgsPointXY
+
+    proj = project or QgsProject.instance()
+    counts: Dict[str, int] = {}
+
+    for stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT"):
+        items = sources_dict.get(stype, [])
+        if not items:
+            continue
+
+        layer = create_or_activate_source_layer(stype, project=proj, iface=None)
+        if not layer:
+            continue
+
+        if clear_existing:
+            # Delete existing features
+            fids = [f.id() for f in layer.getFeatures()]
+            if fids:
+                layer.dataProvider().deleteFeatures(fids)
+
+        new_features = []
+        for item in items:
+            feat = QgsFeature(layer.fields())
+            for field in layer.fields():
+                fname = field.name()
+                if fname in item:
+                    feat.setAttribute(fname, item[fname])
+
+            geom = None
+            if stype == "POINT":
+                x = float(item.get("x", 0.0))
+                y = float(item.get("y", 0.0))
+                geom = QgsGeometry.fromPointXY(QgsPointXY(x, y))
+
+            elif stype == "LINE":
+                xs = float(item.get("x_start", 0.0))
+                ys = float(item.get("y_start", 0.0))
+                xe = float(item.get("x_end", 100.0))
+                ye = float(item.get("y_end", 100.0))
+                geom = QgsGeometry.fromPolylineXY([QgsPointXY(xs, ys), QgsPointXY(xe, ye)])
+
+            elif stype == "AREAPOLY":
+                verts = item.get("vertices", [])
+                if verts:
+                    pts = [QgsPointXY(float(p[0]), float(p[1])) for p in verts]
+                    if pts[0] != pts[-1]:
+                        pts.append(pts[0])
+                    geom = QgsGeometry.fromPolygonXY([pts])
+
+            elif stype == "OPENPIT":
+                x = float(item.get("x", 0.0))
+                y = float(item.get("y", 0.0))
+                x_dim = float(item.get("x_dimension", 100.0))
+                y_dim = float(item.get("y_dimension", 100.0))
+                hx = x_dim / 2.0
+                hy = y_dim / 2.0
+                pts = [
+                    QgsPointXY(x - hx, y - hy),
+                    QgsPointXY(x + hx, y - hy),
+                    QgsPointXY(x + hx, y + hy),
+                    QgsPointXY(x - hx, y + hy),
+                    QgsPointXY(x - hx, y - hy),
+                ]
+                geom = QgsGeometry.fromPolygonXY([pts])
+
+            if geom and not geom.isEmpty():
+                feat.setGeometry(geom)
+                new_features.append(feat)
+
+        if new_features:
+            layer.dataProvider().addFeatures(new_features)
+            layer.updateExtents()
+            counts[stype] = len(new_features)
+
+    return counts

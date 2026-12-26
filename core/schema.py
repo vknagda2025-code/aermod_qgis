@@ -40,6 +40,7 @@ GEOM_TYPES = {
 SCHEMAS: Dict[str, List[SourceField]] = {
     "POINT": [
         SourceField("source_id", str, "POINT1", "", "Unique source identifier"),
+        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_ROAD, CHP, ALL)"),
         SourceField("emis_rate", float, 1.0, "g/s", "Emission rate"),
         SourceField("release_h", float, 10.0, "m", "Stack release height above ground"),
         SourceField("temp_k", float, 293.15, "K", "Stack gas exit temperature"),
@@ -49,6 +50,7 @@ SCHEMAS: Dict[str, List[SourceField]] = {
     ],
     "LINE": [
         SourceField("source_id", str, "LINE1", "", "Unique source identifier"),
+        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_ROAD, CHP, ALL)"),
         SourceField("emis_rate", float, 1.0, "g/s", "Total emission rate for line"),
         SourceField("release_h", float, 1.0, "m", "Release height above ground"),
         SourceField("init_sy", float, 5.0, "m", "Initial lateral dispersion parameter sigma-y"),
@@ -58,6 +60,7 @@ SCHEMAS: Dict[str, List[SourceField]] = {
     ],
     "AREAPOLY": [
         SourceField("source_id", str, "AREA1", "", "Unique source identifier"),
+        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_ROAD, CHP, ALL)"),
         SourceField("emis_rate", float, 1.0, "g/s", "Total emission rate for area"),
         SourceField("release_h", float, 0.0, "m", "Release height above ground"),
         SourceField("init_sz", float, 1.0, "m", "Initial vertical dispersion parameter sigma-z"),
@@ -65,6 +68,7 @@ SCHEMAS: Dict[str, List[SourceField]] = {
     ],
     "OPENPIT": [
         SourceField("source_id", str, "PIT1", "", "Unique source identifier"),
+        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_ROAD, CHP, ALL)"),
         SourceField("emis_rate", float, 1.0, "g/s", "Total emission rate for open pit"),
         SourceField("release_h", float, 0.0, "m", "Release height above ground"),
         SourceField("pit_depth", float, 10.0, "m", "Average pit depth"),

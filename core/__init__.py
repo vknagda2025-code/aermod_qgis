@@ -22,9 +22,16 @@ from .met_converter import (
     MetQAQCReport,
     MetQAQCFinding,
 )
+from .source_excel import (
+    export_sources_to_excel,
+    import_sources_from_excel,
+)
 from .aermod_runner import (
     run_aermod_pipeline,
+    run_multi_pollutant_pipeline,
     generate_aermod_inp,
+    validate_aermod_pre_run,
+    extract_readable_aermod_errors,
     parse_plotfile_to_csv_and_geojson,
 )
 
@@ -42,7 +49,12 @@ __all__ = [
     "MetValidationError",
     "MetQAQCReport",
     "MetQAQCFinding",
+    "export_sources_to_excel",
+    "import_sources_from_excel",
     "run_aermod_pipeline",
+    "run_multi_pollutant_pipeline",
     "generate_aermod_inp",
+    "validate_aermod_pre_run",
+    "extract_readable_aermod_errors",
     "parse_plotfile_to_csv_and_geojson",
 ]
