@@ -2,6 +2,8 @@
 
 An open-source Python QGIS plugin designed for air quality Environmental Impact Assessment (EIA) dispersion modeling on **Windows 11** using `pyaermod` and official US EPA regulatory binaries (`aermod.exe`, `aermap.exe`).
 
+> 📖 **Comprehensive User & Installation Manual**: For complete step-by-step installation walkthroughs, QA/QC validation details, source apportionment instructions, and troubleshooting, see the [User & Installation Manual (MANUAL.md)](MANUAL.md).
+
 ---
 
 ## Architecture Overview
@@ -33,6 +35,7 @@ aermod_qgis/
 │   └── README.md               # Instructions to place official EPA aermod.exe and aermap.exe here
 ├── tests/
 │   └── test_core.py            # Pytest unit tests for all core modules (13 tests)
+├── MANUAL.md                   # Complete Installation & User Manual
 ├── requirements.txt            # pyaermod, pandas, openpyxl, numpy, matplotlib, pyproj, pytest
 └── README.md                   # Windows 11 installation and user guide
 ```
