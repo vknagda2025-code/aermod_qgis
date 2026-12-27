@@ -119,10 +119,20 @@ All source layers follow strict standardized schemas. All emission rates are in 
 
 | Source Type | Fields | Types | Units | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| **`POINT`** | `source_id`<br>`src_group`<br>`emis_rate`<br>`release_h`<br>`temp_k`<br>`exit_vel`<br>`diam_m`<br>`base_elev` | `str`<br>`str`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float` | -<br>-<br>g/s<br>m<br>K<br>m/s<br>m<br>m | Unique identifier<br>Source group tag ($\le 8$ chars, e.g. `CHP`, `ALL`)<br>Emission rate<br>Stack release height<br>Gas exit temperature<br>Gas exit velocity<br>Stack inside diameter<br>Base elevation MSL |
-| **`LINE`** | `source_id`<br>`src_group`<br>`emis_rate`<br>`release_h`<br>`init_sy`<br>`init_sz`<br>`width_m`<br>`base_elev` | `str`<br>`str`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float` | -<br>-<br>g/s<br>m<br>m<br>m<br>m<br>m | Unique identifier<br>Source group tag ($\le 8$ chars, e.g. `HAUL_RD`, `ALL`)<br>Total emission rate<br>Release height<br>Initial $\sigma_y$<br>Initial $\sigma_z$<br>Roadway width<br>Base elevation MSL |
-| **`AREAPOLY`**| `source_id`<br>`src_group`<br>`emis_rate`<br>`release_h`<br>`init_sz`<br>`base_elev` | `str`<br>`str`<br>`float`<br>`float`<br>`float`<br>`float` | -<br>-<br>g/s<br>m<br>m<br>m | Unique identifier<br>Source group tag ($\le 8$ chars, e.g. `MINING`, `ALL`)<br>Total emission rate<br>Release height<br>Initial $\sigma_z$<br>Base elevation MSL |
-| **`OPENPIT`** | `source_id`<br>`src_group`<br>`emis_rate`<br>`release_h`<br>`pit_depth`<br>`base_elev` | `str`<br>`str`<br>`float`<br>`float`<br>`float`<br>`float` | -<br>-<br>g/s<br>m<br>m<br>m | Unique identifier<br>Source group tag ($\le 8$ chars, e.g. `MINING`, `ALL`)<br>Total emission rate<br>Release height<br>Average pit depth<br>Base elevation MSL |
+| **`POINT`** | `source_id`<br>`src_group`<br>`emis_rate`<br>`emis_pm10`<br>`emis_pm25`<br>`emis_so2`<br>`emis_nox`<br>`release_h`<br>`temp_k`<br>`exit_vel`<br>`diam_m`<br>`base_elev` | `str`<br>`str`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float` | -<br>-<br>g/s<br>g/s<br>g/s<br>g/s<br>g/s<br>m<br>K<br>m/s<br>m<br>m | Unique identifier<br>Source group tag ($\le 8$ chars, e.g. `CHP`, `ALL`)<br>General emission rate<br>PM10 rate ($\ge 0$ overrides general)<br>PM2.5 rate ($\ge 0$ overrides general)<br>SO2 rate ($\ge 0$ overrides general)<br>NOx rate ($\ge 0$ overrides general)<br>Stack release height<br>Gas exit temperature<br>Gas exit velocity<br>Stack inside diameter<br>Base elevation MSL |
+| **`LINE`** | `source_id`<br>`src_group`<br>`emis_rate`<br>`emis_pm10`<br>`emis_pm25`<br>`emis_so2`<br>`emis_nox`<br>`release_h`<br>`init_sy`<br>`init_sz`<br>`width_m`<br>`base_elev` | `str`<br>`str`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float` | -<br>-<br>g/s<br>g/s<br>g/s<br>g/s<br>g/s<br>m<br>m<br>m<br>m<br>m | Unique identifier<br>Source group tag ($\le 8$ chars, e.g. `HAUL_RD`, `ALL`)<br>Total emission rate (g/s, normalized to g/(s·m²))<br>PM10 rate<br>PM2.5 rate<br>SO2 rate<br>NOx rate<br>Release height<br>Initial $\sigma_y$<br>Initial $\sigma_z$<br>Roadway width<br>Base elevation MSL |
+| **`AREAPOLY`**| `source_id`<br>`src_group`<br>`emis_rate`<br>`emis_pm10`<br>`emis_pm25`<br>`emis_so2`<br>`emis_nox`<br>`release_h`<br>`init_sz`<br>`base_elev` | `str`<br>`str`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float` | -<br>-<br>g/s<br>g/s<br>g/s<br>g/s<br>g/s<br>m<br>m<br>m | Unique identifier<br>Source group tag ($\le 8$ chars, e.g. `MINING`, `ALL`)<br>Total emission rate (g/s, normalized to g/(s·m²))<br>PM10 rate<br>PM2.5 rate<br>SO2 rate<br>NOx rate<br>Release height<br>Initial $\sigma_z$<br>Base elevation MSL |
+| **`OPENPIT`** | `source_id`<br>`src_group`<br>`emis_rate`<br>`emis_pm10`<br>`emis_pm25`<br>`emis_so2`<br>`emis_nox`<br>`release_h`<br>`pit_depth`<br>`base_elev` | `str`<br>`str`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float`<br>`float` | -<br>-<br>g/s<br>g/s<br>g/s<br>g/s<br>g/s<br>m<br>m<br>m | Unique identifier<br>Source group tag ($\le 8$ chars, e.g. `MINING`, `ALL`)<br>Total emission rate (g/s, normalized to g/(s·m²))<br>PM10 rate<br>PM2.5 rate<br>SO2 rate<br>NOx rate<br>Release height<br>Average pit depth<br>Base elevation MSL (SW corner auto-computed) |
+
+---
+
+## Emission Units & Geometry Normalization
+
+AERMOD requires different physical units depending on source type:
+- **`POINT` Sources**: Total mass rate in **g/s**.
+- **`LINE` Sources**: Area-normalized rate in **g/(s·m²)**. The runner automatically calculates road surface area ($\text{Length} \times \text{width\_m}$) and divides total g/s by the area. `width_m` is written as the road width / initial lateral dimension.
+- **`AREAPOLY` Sources**: Area-normalized rate in **g/(s·m²)**. The runner computes the polygon area via the Shoelace formula and divides total g/s by polygon area.
+- **`OPENPIT` Sources**: Area-normalized rate in **g/(s·m²)**. The runner computes pit surface area ($X_{dim} \times Y_{dim}$) and normalizes total rate. Furthermore, AERMOD requires the coordinates of the **South-West (SW) corner**; the runner automatically translates centroid or bounding-box coordinates to the SW corner.
 
 ---
 
@@ -132,32 +142,39 @@ All source layers follow strict standardized schemas. All emission rates are in 
 1. Open the plugin dock widget.
 2. Under **Met Excel (.xlsx)**, select your hourly weather spreadsheet.
    - Expected columns (case-insensitive): `datetime`, `wd`, `ws`, `temp_c`, `rh`, `cloud`.
+   - Supports **DD/MM/YYYY** international dates via `dayfirst=True`.
 3. *(Optional)* Click **Check / Audit Met Data**:
-   - Audits temperature physical bounds (e.g. detecting Kelvin temperatures mistakenly entered in Celsius), negative wind speeds, corrupt timestamps, and Sentinel `-999` codes.
+   - Audits temperature bounds, negative wind speeds, corrupt timestamps, and Sentinel `-999` codes.
+   - Detects prolonged gaps ($\ge 4$ consecutive missing hours).
    - Points directly to the **exact Excel row number** for rapid correction.
 4. Enter site coordinates (**Latitude** and **Longitude**).
 5. Select an output folder.
-6. Click **Generate SFC & PFL**. The module converts calm winds, converts hours to AERMOD's 1-24 convention, computes screening boundary layer parameters, writes `site.sfc` and `site.pfl`, and auto-fills Tab 3 paths.
+6. Click **Generate SFC & PFL**:
+   - Preserves native calm wind hours ($0.0\text{ m/s}$) for AERMOD calm handling.
+   - Vector wind direction interpolation wraps properly across North ($360^\circ/0^\circ$).
+   - Automatically converts cloud cover from oktas ($0-8$) to tenths ($0-10$, where $8\text{ oktas} = 10\text{ tenths}$).
+   - Writes `site.sfc` and `site.pfl` files and auto-fills Tab 3 paths.
 
 ### Tab 2 — Sources Digitizing & Excel Import/Export
 1. **Digitizing**: Click **Add Point**, **Add Line**, **Add Polygon**, or **Add OpenPit** to create fixed-schema layers and digitize features on the map.
-2. **Assign Groups**: Set the `src_group` field (e.g., `MINING`, `HAUL_RD`, `CHP`) for EIA source apportionment.
+2. **Assign Groups & Multi-Chem**: Set `src_group` (e.g. `MINING`, `HAUL_RD`, `CHP`) and pollutant-specific emission rates (`emis_pm10`, `emis_so2`, etc.).
 3. **Excel Template Export/Import**:
-   - Click **Export Sources to Excel** to save the layers into a multi-sheet spreadsheet.
+   - Click **Export Sources to Excel** to save the layers into a multi-sheet spreadsheet (empty layers write clean headers with zero dummy rows).
    - Edit emission rates or source heights in bulk in Excel.
-   - Click **Import Sources from Excel** to load the spreadsheet directly back into QGIS layers.
+   - Click **Import Sources from Excel** to load the spreadsheet directly back into QGIS layers (automatically filters out sample rows).
 
 ### Tab 3 — DEM & Multi-Pollutant Execution
 1. Verify `.sfc` and `.pfl` files are populated.
-2. *(Optional)* Select a DEM GeoTIFF if elevation processing is desired with `aermap.exe`. (If omitted, the model runs cleanly in `FLAT` terrain mode).
+2. *(Optional)* Select a DEM GeoTIFF if elevation processing is desired with `aermap.exe`. If `aermap.exe` is absent, the model executes safely in `FLAT` terrain mode with a clear advisory warning rather than running `ELEV DFAULT` with 0 receptor heights.
 3. Ensure the **EPA Bin Folder** points to your directory containing `aermod.exe`.
 4. Select one or more **Pollutants** (`PM10`, `PM2.5`, `SO2`, `NOx`) and an **Averaging Period** (`1`, `24`, `ANNUAL`).
 5. Set receptor grid spacing and radius.
 6. Click **Run AERMOD**:
-   - Validates all input parameters before invocation.
+   - Validates all input parameters before invocation (blocks geographic degree CRSs like EPSG:4326 and non-positive stack dimensions).
+   - Cleans old plot files, CSVs, and GeoJSONs before running to prevent false successes.
    - Generates 5-pathway `.inp` files and separate `SRCGROUP` plotfile definitions.
-   - Executes `aermod.exe`.
-   - Parses results into CSVs and GeoJSON contours.
+   - Checks binary execution return codes (`proc.returncode != 0`).
+   - Parses results into CSVs and GeoJSON contours via Matplotlib 3.8+ `cs.allsegs`.
    - Renders graduated color ramps directly on the QGIS canvas.
 
 ---
@@ -170,13 +187,13 @@ To run the automated headless test suite:
 pytest tests/test_core.py -v
 ```
 
-All 13 core test scenarios execute headlessly without QGIS or PyQt:
-1. `test_schema_definitions`: Schema verification with `src_group`
+All 23 core test scenarios execute headlessly without QGIS or PyQt:
+1. `test_schema_definitions`: Schema verification with `src_group` and multi-pollutant fields
 2. `test_schema_attribute_validation`: Attribute coercion, sanitization, and defaults
 3. `test_excel_to_sfc_pfl_24hr_synthetic`: 24-hr met conversion, 1-24 hour convention, calm handling
 4. `test_excel_to_sfc_pfl_missing_columns`: Clear error reporting for missing headers
 5. `test_excel_to_sfc_pfl_absurd_data_points_to_exact_rows`: Audit QA/QC pointing to exact Excel row numbers
-6. `test_excel_to_sfc_pfl_recovers_sentinels_and_calms`: Sentinel recovery and calm clipping
+6. `test_excel_to_sfc_pfl_recovers_sentinels_and_calms`: Sentinel recovery and calm handling
 7. `test_source_excel_export_and_import_roundtrip`: Full round-trip Excel source template import/export
 8. `test_validate_aermod_pre_run_catches_invalid_inputs`: Pre-run validation for emissions and heights
 9. `test_aermod_runner_generate_inp`: 5-pathway deck with `SRCGROUP` and per-group plotfiles
@@ -184,3 +201,13 @@ All 13 core test scenarios execute headlessly without QGIS or PyQt:
 11. `test_aermod_runner_plotfile_parsing_to_csv_and_geojson`: Plotfile parsing and Matplotlib 3.8+ `cs.allsegs` contours
 12. `test_run_multi_pollutant_pipeline_batch_directory_structure`: Multi-chem batch segregation
 13. `test_run_aermod_pipeline_graceful_missing_binary`: Graceful missing binary error handling
+14. `test_dockwidget_import_with_stubbed_qgis`: UI imports cleanly without crash or NameError
+15. `test_emission_units_area_normalization`: AREAPOLY, LINE, and OPENPIT area normalization ($g/(s\cdot m^2)$), road width, and SW pit coordinates
+16. `test_pollutant_specific_emission_rates`: Multi-pollutant specific rates override general rate
+17. `test_dem_fallback_to_flat_when_aermap_absent`: DEM without AERMAP falls back cleanly to FLAT terrain mode
+18. `test_false_success_prevention`: Stale plotfiles wiped and non-zero exit code fails execution
+19. `test_no_invented_sources_and_sample_rows_not_reimported`: Empty inventory blocked and sample rows not re-imported
+20. `test_vector_wind_direction_interpolation`: Vector interpolation across North ($350^\circ$ and $10^\circ \to 360^\circ$)
+21. `test_error_parser_does_not_flag_w481_as_fatal`: Regex error parser classifies `ME W481` as WARNING, not FATAL
+22. `test_cloud_cover_oktas_to_tenths`: Okta-to-tenth scaling ($8\text{ oktas} = 10\text{ tenths}$)
+23. `test_dayfirst_date_parsing`: International DD/MM/YYYY date parsing

@@ -25,10 +25,13 @@ from aermod_qgis.core.schema import (
     SOURCE_TYPES,
     get_schema_field_names,
     validate_attributes,
+    get_effective_emission_rate,
 )
 from aermod_qgis.core.met_converter import (
     excel_to_sfc_pfl,
     validate_met_excel,
+    validate_and_clean_met_dataframe,
+    _interpolate_wind_direction,
     MetValidationError,
 )
 from aermod_qgis.core.source_excel import (
@@ -57,22 +60,26 @@ def test_schema_definitions():
 
     point_fields = get_schema_field_names("POINT")
     assert point_fields == [
-        "source_id", "src_group", "emis_rate", "release_h", "temp_k", "exit_vel", "diam_m", "base_elev"
+        "source_id", "src_group", "emis_rate", "emis_pm10", "emis_pm25", "emis_so2", "emis_nox",
+        "release_h", "temp_k", "exit_vel", "diam_m", "base_elev"
     ]
 
     line_fields = get_schema_field_names("LINE")
     assert line_fields == [
-        "source_id", "src_group", "emis_rate", "release_h", "init_sy", "init_sz", "width_m", "base_elev"
+        "source_id", "src_group", "emis_rate", "emis_pm10", "emis_pm25", "emis_so2", "emis_nox",
+        "release_h", "init_sy", "init_sz", "width_m", "base_elev"
     ]
 
     area_fields = get_schema_field_names("AREAPOLY")
     assert area_fields == [
-        "source_id", "src_group", "emis_rate", "release_h", "init_sz", "base_elev"
+        "source_id", "src_group", "emis_rate", "emis_pm10", "emis_pm25", "emis_so2", "emis_nox",
+        "release_h", "init_sz", "base_elev"
     ]
 
     pit_fields = get_schema_field_names("OPENPIT")
     assert pit_fields == [
-        "source_id", "src_group", "emis_rate", "release_h", "pit_depth", "base_elev"
+        "source_id", "src_group", "emis_rate", "emis_pm10", "emis_pm25", "emis_so2", "emis_nox",
+        "release_h", "pit_depth", "base_elev"
     ]
 
 
@@ -156,9 +163,9 @@ def test_excel_to_sfc_pfl_24hr_synthetic(tmp_path: Path):
     assert pfl_df["hour"].min() == 1
     assert pfl_df["hour"].max() == 24
 
-    # 5. Verify calm wind speed clipping to minimum 0.5 m/s
-    assert sfc_df.iloc[0]["wind_speed"] >= 0.5
-    assert pfl_df.iloc[0]["wind_speed"] >= 0.5
+    # 5. Verify calm wind speed preservation for native AERMOD calm-hour handling
+    assert pytest.approx(sfc_df.iloc[0]["wind_speed"], 0.01) == 0.1
+    assert pytest.approx(pfl_df.iloc[0]["wind_speed"], 0.01) == 0.1
 
     # 6. Verify header coordinates
     hdr = sfc_parsed["header"]
@@ -692,3 +699,290 @@ def test_run_aermod_pipeline_graceful_missing_binary(tmp_path: Path):
     assert status["ok"] is False
     assert any("aermod.exe" in err for err in status["errors"])
     assert (run_dir / "aermod.inp").is_file()  # Verified input was still written
+
+
+# =============================================================================
+# 7. Targeted Tests for Observer Critique (Items 1-8 & High/Medium Findings)
+# =============================================================================
+def test_dockwidget_import_with_stubbed_qgis():
+    """Item 1: Verify dockwidget.py loads without NameError: name 'List' is not defined."""
+    import sys
+    import importlib
+    from unittest.mock import MagicMock
+
+    modules_to_mock = [
+        "qgis", "qgis.PyQt", "qgis.PyQt.QtWidgets", "qgis.PyQt.QtCore",
+        "qgis.PyQt.QtGui", "qgis.core", "qgis.gui", "PyQt5",
+        "PyQt5.QtWidgets", "PyQt5.QtCore", "PyQt5.QtGui"
+    ]
+    saved = {m: sys.modules.get(m) for m in modules_to_mock}
+    for m in modules_to_mock:
+        sys.modules[m] = MagicMock()
+
+    try:
+        import aermod_qgis.dockwidget as dw
+        importlib.reload(dw)
+        assert hasattr(dw, "AermodDockWidget")
+    finally:
+        for m, orig in saved.items():
+            if orig is None:
+                sys.modules.pop(m, None)
+            else:
+                sys.modules[m] = orig
+
+
+def test_emission_units_area_normalization():
+    """Item 2, 3, 4: Verify area-normalization, road width, and SW pit coordinates in AERMOD deck."""
+    # 1. AREAPOLY: 200m x 100m = 20,000 m2. Total 2.0 g/s -> 0.000100 g/(s·m2)
+    # 2. LINE: (1000, 1000) to (1500, 1000) length=500m, width=10m -> Area=5000 m2.
+    #    Total 5.0 g/s -> 0.001000 g/(s·m2). Road width must be 10.0 m.
+    # 3. OPENPIT: center (1000, 2000), 250m x 200m -> Area=50,000 m2.
+    #    Total 10.0 g/s -> 0.000200 g/(s·m2). SW corner = (1000 - 125, 2000 - 100) = (875, 1900).
+    sources = {
+        "AREAPOLY": [{
+            "source_id": "PILE_1",
+            "src_group": "STORAGE",
+            "emis_rate": 2.0,
+            "release_h": 5.0,
+            "init_sz": 1.5,
+            "base_elev": 10.0,
+            "polygon": [
+                [1000.0, 1000.0],
+                [1200.0, 1000.0],
+                [1200.0, 1100.0],
+                [1000.0, 1100.0],
+                [1000.0, 1000.0],
+            ]
+        }],
+        "LINE": [{
+            "source_id": "ROAD_1",
+            "src_group": "HAUL_RD",
+            "emis_rate": 5.0,
+            "release_h": 2.0,
+            "width_m": 10.0,
+            "init_sz": 1.0,
+            "base_elev": 5.0,
+            "coordinates": [
+                [1000.0, 1000.0],
+                [1500.0, 1000.0],
+            ]
+        }],
+        "OPENPIT": [{
+            "source_id": "PIT_1",
+            "src_group": "MINING",
+            "emis_rate": 10.0,
+            "release_h": 0.0,
+            "pit_depth": 35.0,
+            "base_elev": 250.0,
+            "polygon": [
+                [875.0, 1900.0],
+                [1125.0, 1900.0],
+                [1125.0, 2100.0],
+                [875.0, 2100.0],
+                [875.0, 1900.0],
+            ]
+        }],
+    }
+
+    content = generate_aermod_inp(
+        sources_data=sources,
+        sfc_filename="site.sfc",
+        pfl_filename="site.pfl",
+        pollutant="PM10",
+    )
+
+    # Verify AREAPOLY: rate 0.000100 g/(s·m2) (not 2.0!)
+    assert "PILE_1" in content
+    assert "0.000100" in content or "1.000000E-04" in content or "1.0000E-04" in content
+
+    # Verify LINE: rate 0.001000 g/(s·m2) (not 5.0!) and roadway width 10.0
+    assert "ROAD_1" in content
+    assert "0.001000" in content or "1.000000E-03" in content or "1.0000E-03" in content
+
+    # Verify OPENPIT: rate 0.000200 g/(s·m2) and SW corner coordinates (875.0, 1900.0)
+    assert "PIT_1" in content
+    assert "0.000200" in content or "2.000000E-04" in content or "2.0000E-04" in content
+    assert "875" in content and "1900" in content
+
+
+def test_pollutant_specific_emission_rates():
+    """Item 5: Verify pollutant-specific emission rates override general rate and fall back gracefully."""
+    # 1. Unit helper verification
+    attrs = {
+        "emis_rate": 10.0,
+        "emis_pm10": 2.5,
+        "emis_pm25": 1.2,
+        "emis_so2": -1.0,  # Negative -> fallback to emis_rate
+        "emis_nox": 8.0,
+    }
+    assert get_effective_emission_rate(attrs, "PM10") == 2.5
+    assert get_effective_emission_rate(attrs, "PM2.5") == 1.2
+    assert get_effective_emission_rate(attrs, "PM25") == 1.2
+    assert get_effective_emission_rate(attrs, "SO2") == 10.0
+    assert get_effective_emission_rate(attrs, "NOX") == 8.0
+
+    # 2. Deck generation verification with pollutant-specific rate
+    sources = {
+        "POINT": [{
+            "source_id": "STACK_1",
+            "src_group": "CHP",
+            "emis_rate": 10.0,
+            "emis_pm10": 2.5,
+            "emis_so2": 15.0,
+            "release_h": 30.0,
+            "temp_k": 400.0,
+            "exit_vel": 12.0,
+            "diam_m": 1.5,
+            "base_elev": 0.0,
+            "x": 100.0,
+            "y": 200.0,
+        }]
+    }
+
+    # PM10 run should write 2.5 g/s
+    content_pm10 = generate_aermod_inp(sources, "site.sfc", "site.pfl", pollutant="PM10")
+    assert "2.5" in content_pm10
+
+    # SO2 run should write 15.0 g/s
+    content_so2 = generate_aermod_inp(sources, "site.sfc", "site.pfl", pollutant="SO2")
+    assert "15.0" in content_so2
+
+
+def test_dem_fallback_to_flat_when_aermap_absent(tmp_path: Path):
+    """Item 6: Verify FLAT terrain mode is preserved when DEM is provided but AERMAP is absent."""
+    sfc_dummy = tmp_path / "test.sfc"
+    pfl_dummy = tmp_path / "test.pfl"
+    dem_dummy = tmp_path / "dem.tif"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+    dem_dummy.write_text("DUMMY DEM")
+
+    res = run_aermod_pipeline(
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100}]},
+        sfc_path=sfc_dummy,
+        pfl_path=pfl_dummy,
+        dem_path=dem_dummy,
+        output_dir=tmp_path / "flat_run",
+        bin_dir=tmp_path / "empty_bin",
+    )
+    assert any("executing in FLAT terrain mode" in w for w in res["warnings"])
+    inp_content = (tmp_path / "flat_run" / "aermod.inp").read_text()
+    assert "ELEV DFAULT" not in inp_content
+
+
+def test_false_success_prevention(tmp_path: Path):
+    """Item 7: Verify non-zero returncode fails and wipes old plot files to prevent false success."""
+    run_dir = tmp_path / "run_fail"
+    run_dir.mkdir()
+    # Stale plotfile that should be deleted
+    stale_plt = run_dir / "aermod_all.plt"
+    stale_plt.write_text("STALE RESULTS FROM PREVIOUS RUN")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_exe = fake_bin / "aermod.exe"
+    # Create fake executable that fails with exit code 1
+    fake_exe.write_text("#!/bin/sh\nexit 1\n")
+    fake_exe.chmod(0o755)
+
+    sfc_dummy = tmp_path / "test.sfc"
+    pfl_dummy = tmp_path / "test.pfl"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+
+    res = run_aermod_pipeline(
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100}]},
+        sfc_path=sfc_dummy,
+        pfl_path=pfl_dummy,
+        dem_path=None,
+        output_dir=run_dir,
+        bin_dir=fake_bin,
+    )
+    assert res["ok"] is False
+    assert not (run_dir / "results.csv").is_file()
+    assert not (run_dir / "contours.geojson").is_file()
+
+
+def test_no_invented_sources_and_sample_rows_not_reimported(tmp_path: Path):
+    """Item 8: Verify empty source inventory fails validation and sample rows are not imported."""
+    # 1. Empty inventory fails pre-run check
+    is_valid, errors, warnings = validate_aermod_pre_run(
+        sources_data={},
+        sfc_path=tmp_path / "dummy.sfc",
+        pfl_path=tmp_path / "dummy.pfl",
+    )
+    assert is_valid is False
+    assert any("No emission sources provided" in e for e in errors)
+
+    # 2. Export empty layers without sample rows
+    xlsx_path = tmp_path / "clean_empty.xlsx"
+    export_sources_to_excel({}, xlsx_path, include_samples_if_empty=False)
+    imported = import_sources_from_excel(xlsx_path)
+    assert len(imported["POINT"]) == 0
+    assert len(imported["LINE"]) == 0
+    assert len(imported["AREAPOLY"]) == 0
+    assert len(imported["OPENPIT"]) == 0
+
+
+def test_vector_wind_direction_interpolation():
+    """Verify that vector wind direction interpolation wraps properly across 360/0 deg."""
+    # 350 deg and 10 deg midpoint across north must be 360/0 deg, NOT 180 deg
+    s = pd.Series([350.0, np.nan, 10.0])
+    interp = _interpolate_wind_direction(s, limit=1)
+    assert pytest.approx(interp.iloc[1], 0.1) == 360.0
+
+
+def test_error_parser_does_not_flag_w481_as_fatal(tmp_path: Path):
+    """Verify regex-based error parser classifies W481 containing 'ESTIMATED' as WARNING, not FATAL."""
+    out_file = tmp_path / "aermod.out"
+    out_file.write_text(
+        "   ME W481 1200 METQA: Upper air sounding contains ESTIMATED data for hour 12\n"
+        "   SO E100 1205 INPCHK: Source STACK1 release height is negative\n"
+    )
+    has_fatal, fatal_msgs, warning_msgs = extract_readable_aermod_errors(tmp_path)
+    assert has_fatal is True
+    assert len(fatal_msgs) == 1
+    assert "SO E100" in fatal_msgs[0]
+    assert len(warning_msgs) == 1
+    assert "ME W481" in warning_msgs[0]
+
+
+def test_cloud_cover_oktas_to_tenths(tmp_path: Path):
+    """Verify that cloud cover in oktas (0-8) scales so 8 oktas becomes 10 tenths."""
+    dates = pd.date_range("2024-01-01 00:00:00", periods=24, freq="h")
+    df = pd.DataFrame({
+        "datetime": dates,
+        "wd": [180.0] * 24,
+        "ws": [3.0] * 24,
+        "temp_c": [20.0] * 24,
+        "rh": [60.0] * 24,
+        "cloud": [8.0] * 24,  # 8 oktas = overcast
+    })
+    xlsx_path = tmp_path / "met_oktas.xlsx"
+    df.to_excel(xlsx_path, index=False)
+    sfc_path, _ = excel_to_sfc_pfl(xlsx_path, tmp_path / "met_out", lat=20.0, lon=78.0)
+    sfc_parsed = read_surface_file(sfc_path)
+    # 8 oktas must be converted to 10 tenths (overcast in AERMOD)
+    assert (sfc_parsed["data"]["ccvr"] == 10).all()
+
+
+def test_dayfirst_date_parsing():
+    """Verify DD/MM/YYYY timestamps parse dayfirst correctly without confusion."""
+    df = pd.DataFrame({
+        "datetime": ["01/12/2025 01:00", "01/12/2025 02:00"],
+        "wd": [180.0, 190.0],
+        "ws": [3.0, 3.5],
+        "temp_c": [22.0, 21.5],
+        "rh": [60.0, 65.0],
+        "cloud": [5.0, 5.0],
+    })
+    clean_df, report = validate_and_clean_met_dataframe(
+        df,
+        matched_cols={"datetime": "datetime", "wd": "wd", "ws": "ws", "temp_c": "temp_c", "rh": "rh", "cloud": "cloud"},
+        dayfirst=True,
+    )
+    assert report.is_valid
+    d0 = clean_df["_clean_dt"][0]
+    assert d0.day == 1
+    assert d0.month == 12
+    assert d0.year == 2025

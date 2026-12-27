@@ -183,13 +183,42 @@ def _is_sentinel_missing(val: Any) -> bool:
     return val_str in SENTINEL_STRINGS
 
 
+def _interpolate_wind_direction(wd_series: pd.Series, limit: int = 3) -> pd.Series:
+    """Interpolate missing wind directions using vector decomposition.
+
+    Prevents erroneous 180-degree interpolation between 350 deg and 10 deg.
+    Converts angles to unit vectors (x = sin(rad), y = cos(rad)),
+    interpolates x and y linearly, and reconstructs angles via atan2.
+    """
+    rad = np.radians(wd_series)
+    sin_s = np.sin(rad)
+    cos_s = np.cos(rad)
+
+    sin_interp = sin_s.interpolate(method="linear", limit=limit).bfill().ffill()
+    cos_interp = cos_s.interpolate(method="linear", limit=limit).bfill().ffill()
+
+    interp_rad = np.arctan2(sin_interp, cos_interp)
+    interp_deg = (np.degrees(interp_rad) + 360.0) % 360.0
+    # Map 0.0 to 360.0 as standard in meteorological azimuth
+    interp_deg = interp_deg.replace(0.0, 360.0)
+    return interp_deg
+
+
 def validate_and_clean_met_dataframe(
     df: pd.DataFrame,
     matched_cols: Dict[str, str],
+    dayfirst: bool = True,
+    date_format: Optional[str] = None,
 ) -> Tuple[pd.DataFrame, MetQAQCReport]:
     """Perform rigorous physical range and continuity QA/QC on met data.
 
     Points to exact Excel row numbers (header is Row 1, data row i is Row i + 2).
+
+    Args:
+        df: Input DataFrame.
+        matched_cols: Dictionary mapping standard names to actual columns.
+        dayfirst: Whether to interpret the first value in ambiguous dates as the day (DD/MM/YYYY).
+        date_format: Optional explicit strftime format string (e.g. "%d/%m/%Y %H:%M").
 
     Returns:
         Tuple of (cleaned_df, qa_qc_report)
@@ -220,7 +249,10 @@ def validate_and_clean_met_dataframe(
             continue
 
         try:
-            parsed = pd.to_datetime(raw_val)
+            if date_format:
+                parsed = pd.to_datetime(raw_val, format=date_format)
+            else:
+                parsed = pd.to_datetime(raw_val, dayfirst=dayfirst)
             parsed_dates.append(parsed.to_pydatetime() if hasattr(parsed, "to_pydatetime") else parsed)
         except Exception:
             findings.append(
@@ -426,7 +458,7 @@ def validate_and_clean_met_dataframe(
                     excel_row=excel_row,
                     column="ws",
                     value=val,
-                    message=f"Calm wind speed ({val:.2f} m/s) clipped to AERMOD screening minimum (0.50 m/s).",
+                    message=f"Calm wind speed ({val:.2f} m/s) detected.",
                 )
             )
 
@@ -482,6 +514,45 @@ def validate_and_clean_met_dataframe(
             )
 
         wd_vals.append(val)
+
+    # Check for prolonged consecutive missing periods (>= 4 hours) in wind
+    consec_ws = 0
+    for idx, v in enumerate(ws_vals):
+        if np.isnan(v):
+            consec_ws += 1
+            if consec_ws == 4:
+                findings.append(
+                    MetQAQCFinding(
+                        severity="WARNING",
+                        excel_row=idx + 2,
+                        column="ws",
+                        value=">=4 missing",
+                        message="Extended gap in wind speed (>= 4 consecutive hours). "
+                                "Linear interpolation over extended gaps may compromise EIA validity; "
+                                "consider using AERMET with onsite/NWS data for regulatory submissions.",
+                    )
+                )
+        else:
+            consec_ws = 0
+
+    consec_wd = 0
+    for idx, v in enumerate(wd_vals):
+        if np.isnan(v):
+            consec_wd += 1
+            if consec_wd == 4:
+                findings.append(
+                    MetQAQCFinding(
+                        severity="WARNING",
+                        excel_row=idx + 2,
+                        column="wd",
+                        value=">=4 missing",
+                        message="Extended gap in wind direction (>= 4 consecutive hours). "
+                                "Vector interpolation over extended gaps may compromise EIA validity; "
+                                "consider using AERMET with onsite/NWS data for regulatory submissions.",
+                    )
+                )
+        else:
+            consec_wd = 0
 
     # -------------------------------------------------------------------------
     # 5. Relative Humidity Audit (rh)
@@ -557,7 +628,7 @@ def validate_and_clean_met_dataframe(
     clean_df["_clean_dt"] = parsed_dates
     clean_df["_clean_temp"] = pd.Series(temp_vals).interpolate(method="linear", limit=3).bfill().ffill()
     clean_df["_clean_ws"] = pd.Series(ws_vals).interpolate(method="linear", limit=3).bfill().ffill()
-    clean_df["_clean_wd"] = pd.Series(wd_vals).interpolate(method="linear", limit=3).bfill().ffill()
+    clean_df["_clean_wd"] = _interpolate_wind_direction(pd.Series(wd_vals), limit=3)
     clean_df["_clean_rh"] = pd.Series(rh_vals).fillna(50.0).clip(0.0, 100.0)
     clean_df["_clean_cloud"] = pd.Series(cloud_vals).fillna(0.0).clip(0.0, 100.0)
 
@@ -568,11 +639,17 @@ def validate_and_clean_met_dataframe(
     return clean_df, report
 
 
-def validate_met_excel(xlsx_path: Union[str, Path]) -> MetQAQCReport:
+def validate_met_excel(
+    xlsx_path: Union[str, Path],
+    dayfirst: bool = True,
+    date_format: Optional[str] = None,
+) -> MetQAQCReport:
     """Run standalone QA/QC audit on a meteorological Excel file without generating files.
 
     Args:
         xlsx_path: Path to the input .xlsx file.
+        dayfirst: Whether to interpret the first value in ambiguous dates as the day.
+        date_format: Optional explicit strftime format string (e.g. "%d/%m/%Y %H:%M").
 
     Returns:
         MetQAQCReport with all findings, fatal errors, and warnings.
@@ -633,7 +710,9 @@ def validate_met_excel(xlsx_path: Union[str, Path]) -> MetQAQCReport:
             )
         return rep
 
-    _, report = validate_and_clean_met_dataframe(df, matched_cols)
+    _, report = validate_and_clean_met_dataframe(
+        df, matched_cols, dayfirst=dayfirst, date_format=date_format
+    )
     return report
 
 
@@ -643,6 +722,8 @@ def excel_to_sfc_pfl(
     lat: float,
     lon: float,
     site_name: str = "SITE",
+    dayfirst: bool = True,
+    date_format: Optional[str] = None,
 ) -> Tuple[Path, Path]:
     """Convert an Excel meteorological file to AERMOD .sfc and .pfl files with QA/QC validation.
 
@@ -652,7 +733,7 @@ def excel_to_sfc_pfl(
     - ws: Wind speed in m/s
     - temp_c: Ambient temperature in degrees Celsius
     - rh: Relative humidity in percent (0-100)
-    - cloud: Cloud cover in tenths (0-10) or percentage (0-100)
+    - cloud: Cloud cover in tenths (0-10), oktas (0-8), or percentage (0-100)
 
     Args:
         xlsx_path: Path to the input .xlsx file.
@@ -660,6 +741,8 @@ def excel_to_sfc_pfl(
         lat: Site latitude in decimal degrees (-90.0 to 90.0).
         lon: Site longitude in decimal degrees (-180.0 to 180.0).
         site_name: Station/site name identifier (up to 8 alphanumeric chars).
+        dayfirst: Whether to interpret the first value in ambiguous dates as the day.
+        date_format: Optional explicit strftime format string (e.g. "%d/%m/%Y %H:%M").
 
     Returns:
         MetConversionTuple of (sfc_path, pfl_path) which unpacks as a 2-tuple,
@@ -717,7 +800,9 @@ def excel_to_sfc_pfl(
         )
 
     # Perform comprehensive QA/QC Audit
-    clean_df, report = validate_and_clean_met_dataframe(df, matched_cols)
+    clean_df, report = validate_and_clean_met_dataframe(
+        df, matched_cols, dayfirst=dayfirst, date_format=date_format
+    )
 
     # If any FATAL errors exist, abort conversion and point specifically to the errors
     if not report.is_valid:
@@ -750,16 +835,22 @@ def excel_to_sfc_pfl(
     t_c = clean_df["_clean_temp"].to_numpy(dtype=float)
     temp_k = t_c + 273.15
 
-    # 3. Wind speed: clip calm wind speed to minimum 0.5 m/s
-    ws = np.clip(clean_df["_clean_ws"].to_numpy(dtype=float), 0.5, 50.0)
+    # 3. Wind speed: allow calm winds (0.0 m/s) so AERMOD calm-hour processing applies;
+    # cap maximum to 50.0 m/s
+    ws = np.clip(clean_df["_clean_ws"].to_numpy(dtype=float), 0.0, 50.0)
 
     # 4. Wind direction: handle wd % 360, zero converted to 360
     wd = clean_df["_clean_wd"].to_numpy(dtype=float) % 360.0
     wd = np.where(wd == 0.0, 360.0, wd)
 
-    # 5. Cloud cover: convert to tenths 0-10
+    # 5. Cloud cover: convert to tenths (0-10)
+    # If input is in oktas (0-8), scale so 8 oktas = 10 tenths
     cloud_raw = clean_df["_clean_cloud"].to_numpy(dtype=float)
-    if np.nanmax(cloud_raw) > 10.0:
+    max_cloud = float(np.nanmax(cloud_raw)) if len(cloud_raw) > 0 else 0.0
+    is_okta = ("okta" in matched_cols["cloud"].lower()) or (0.0 < max_cloud <= 8.0)
+    if is_okta:
+        ccvr = np.clip(np.round(cloud_raw * (10.0 / 8.0)), 0, 10).astype(int)
+    elif max_cloud > 10.0:
         ccvr = np.clip(np.round(cloud_raw / 10.0), 0, 10).astype(int)
     else:
         ccvr = np.clip(np.round(cloud_raw), 0, 10).astype(int)
@@ -781,7 +872,8 @@ def excel_to_sfc_pfl(
     rho_cp = 1205.0
 
     ln_z_ratio = math.log(zref_wind / z0)
-    ustar = np.clip((von_karman * ws) / ln_z_ratio, 0.10, 3.0)
+    ws_eff_ustar = np.maximum(ws, 0.20)
+    ustar = np.clip((von_karman * ws_eff_ustar) / ln_z_ratio, 0.05, 3.0)
 
     is_day = (hours >= 7) & (hours <= 18)
     h_flux = np.where(is_day, 150.0 * (1.0 - 0.05 * ccvr), -15.0)

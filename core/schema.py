@@ -1,7 +1,8 @@
 """Shared fixed attribute schema for AERMOD sources.
 
 Defines schemas for POINT, LINE, AREAPOLY, and OPENPIT emission sources.
-All emission rates are in g/s, distances and heights in meters, temperatures in Kelvin.
+All emission rates are in g/s (total mass rate), distances and heights in meters, temperatures in Kelvin.
+The core runner automatically handles area-normalization for LINE, AREAPOLY, and OPENPIT sources.
 
 CRITICAL: Pure Python module - DO NOT IMPORT qgis.core or PyQt.
 """
@@ -40,8 +41,12 @@ GEOM_TYPES = {
 SCHEMAS: Dict[str, List[SourceField]] = {
     "POINT": [
         SourceField("source_id", str, "POINT1", "", "Unique source identifier"),
-        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_ROAD, CHP, ALL)"),
-        SourceField("emis_rate", float, 1.0, "g/s", "Emission rate"),
+        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_RD, CHP, ALL)"),
+        SourceField("emis_rate", float, 1.0, "g/s", "General emission rate (g/s)"),
+        SourceField("emis_pm10", float, -1.0, "g/s", "PM10 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_pm25", float, -1.0, "g/s", "PM2.5 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_so2", float, -1.0, "g/s", "SO2 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_nox", float, -1.0, "g/s", "NOx emission rate (g/s, overrides emis_rate if >= 0)"),
         SourceField("release_h", float, 10.0, "m", "Stack release height above ground"),
         SourceField("temp_k", float, 293.15, "K", "Stack gas exit temperature"),
         SourceField("exit_vel", float, 5.0, "m/s", "Stack gas exit velocity"),
@@ -50,8 +55,12 @@ SCHEMAS: Dict[str, List[SourceField]] = {
     ],
     "LINE": [
         SourceField("source_id", str, "LINE1", "", "Unique source identifier"),
-        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_ROAD, CHP, ALL)"),
-        SourceField("emis_rate", float, 1.0, "g/s", "Total emission rate for line"),
+        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_RD, CHP, ALL)"),
+        SourceField("emis_rate", float, 1.0, "g/s", "Total line emission rate (g/s)"),
+        SourceField("emis_pm10", float, -1.0, "g/s", "PM10 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_pm25", float, -1.0, "g/s", "PM2.5 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_so2", float, -1.0, "g/s", "SO2 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_nox", float, -1.0, "g/s", "NOx emission rate (g/s, overrides emis_rate if >= 0)"),
         SourceField("release_h", float, 1.0, "m", "Release height above ground"),
         SourceField("init_sy", float, 5.0, "m", "Initial lateral dispersion parameter sigma-y"),
         SourceField("init_sz", float, 1.0, "m", "Initial vertical dispersion parameter sigma-z"),
@@ -60,16 +69,24 @@ SCHEMAS: Dict[str, List[SourceField]] = {
     ],
     "AREAPOLY": [
         SourceField("source_id", str, "AREA1", "", "Unique source identifier"),
-        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_ROAD, CHP, ALL)"),
-        SourceField("emis_rate", float, 1.0, "g/s", "Total emission rate for area"),
+        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_RD, CHP, ALL)"),
+        SourceField("emis_rate", float, 1.0, "g/s", "Total area emission rate (g/s)"),
+        SourceField("emis_pm10", float, -1.0, "g/s", "PM10 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_pm25", float, -1.0, "g/s", "PM2.5 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_so2", float, -1.0, "g/s", "SO2 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_nox", float, -1.0, "g/s", "NOx emission rate (g/s, overrides emis_rate if >= 0)"),
         SourceField("release_h", float, 0.0, "m", "Release height above ground"),
         SourceField("init_sz", float, 1.0, "m", "Initial vertical dispersion parameter sigma-z"),
         SourceField("base_elev", float, 0.0, "m", "Source base elevation above MSL"),
     ],
     "OPENPIT": [
         SourceField("source_id", str, "PIT1", "", "Unique source identifier"),
-        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_ROAD, CHP, ALL)"),
-        SourceField("emis_rate", float, 1.0, "g/s", "Total emission rate for open pit"),
+        SourceField("src_group", str, "ALL", "", "Source group tag (e.g. MINING, HAUL_RD, CHP, ALL)"),
+        SourceField("emis_rate", float, 1.0, "g/s", "Total open pit emission rate (g/s)"),
+        SourceField("emis_pm10", float, -1.0, "g/s", "PM10 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_pm25", float, -1.0, "g/s", "PM2.5 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_so2", float, -1.0, "g/s", "SO2 emission rate (g/s, overrides emis_rate if >= 0)"),
+        SourceField("emis_nox", float, -1.0, "g/s", "NOx emission rate (g/s, overrides emis_rate if >= 0)"),
         SourceField("release_h", float, 0.0, "m", "Release height above ground"),
         SourceField("pit_depth", float, 10.0, "m", "Average pit depth"),
         SourceField("base_elev", float, 0.0, "m", "Source base elevation above MSL"),
@@ -100,8 +117,62 @@ def get_schema_field_names(source_type: str) -> List[str]:
     return [f.name for f in get_schema_fields(source_type)]
 
 
+def get_effective_emission_rate(attrs: Dict[str, Any], pollutant: str = "PM10") -> float:
+    """Return the pollutant-specific emission rate in g/s, falling back to emis_rate.
+
+    Args:
+        attrs: Dictionary of validated attributes.
+        pollutant: Name of the pollutant (e.g. 'PM10', 'PM2.5', 'SO2', 'NOx').
+
+    Returns:
+        Emission rate in g/s.
+    """
+    pol_clean = str(pollutant).strip().upper().replace(".", "")
+    val = -1.0
+
+    if pol_clean == "PM10":
+        raw = attrs.get("emis_pm10")
+        if raw is not None:
+            try:
+                val = float(raw)
+            except (ValueError, TypeError):
+                val = -1.0
+    elif pol_clean in ("PM25", "PM2.5"):
+        raw = attrs.get("emis_pm25")
+        if raw is not None:
+            try:
+                val = float(raw)
+            except (ValueError, TypeError):
+                val = -1.0
+    elif pol_clean == "SO2":
+        raw = attrs.get("emis_so2")
+        if raw is not None:
+            try:
+                val = float(raw)
+            except (ValueError, TypeError):
+                val = -1.0
+    elif pol_clean in ("NOX", "NO2"):
+        raw = attrs.get("emis_nox")
+        if raw is not None:
+            try:
+                val = float(raw)
+            except (ValueError, TypeError):
+                val = -1.0
+
+    if val >= 0.0:
+        return val
+
+    try:
+        return float(attrs.get("emis_rate", 1.0))
+    except (ValueError, TypeError):
+        return 1.0
+
+
 def validate_attributes(source_type: str, raw_attrs: Dict[str, Any], prefix_id: Optional[str] = None) -> Dict[str, Any]:
     """Validate and coerce attributes against the schema, applying defaults for missing values.
+
+    Does NOT silently clamp physically invalid numbers (e.g. non-positive heights or diameters)
+    so that downstream model validation can explicitly flag them to the user.
 
     Args:
         source_type: One of 'POINT', 'LINE', 'AREAPOLY', 'OPENPIT'.
@@ -136,26 +207,5 @@ def validate_attributes(source_type: str, raw_attrs: Dict[str, Any], prefix_id: 
             except (ValueError, TypeError):
                 val = f.default
         cleaned[f.name] = val
-
-    # Extra sanity checks
-    if source_type.upper() == "POINT":
-        if cleaned["release_h"] <= 0:
-            cleaned["release_h"] = max(cleaned["release_h"], 0.1)
-        if cleaned["diam_m"] <= 0:
-            cleaned["diam_m"] = max(cleaned["diam_m"], 0.1)
-        if cleaned["temp_k"] <= 0:
-            cleaned["temp_k"] = 293.15
-        if cleaned["exit_vel"] < 0:
-            cleaned["exit_vel"] = 0.0
-
-    elif source_type.upper() == "LINE":
-        if cleaned["width_m"] <= 0:
-            cleaned["width_m"] = 10.0
-        if cleaned["init_sy"] <= 0:
-            cleaned["init_sy"] = 1.0
-
-    elif source_type.upper() == "OPENPIT":
-        if cleaned["pit_depth"] <= 0:
-            cleaned["pit_depth"] = 1.0
 
     return cleaned

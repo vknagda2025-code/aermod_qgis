@@ -22,7 +22,10 @@ try:
         QgsVectorLayer,
         QgsWkbTypes,
     )
-    from PyQt5.QtCore import QVariant
+    try:
+        from qgis.PyQt.QtCore import QVariant
+    except ImportError:
+        from PyQt5.QtCore import QVariant
     HAS_QGIS = True
 except ImportError:
     HAS_QGIS = False

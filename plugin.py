@@ -8,13 +8,19 @@ from pathlib import Path
 from typing import Any, Optional
 
 try:
-    from PyQt5.QtCore import Qt
-    from PyQt5.QtGui import QIcon
-    from PyQt5.QtWidgets import QAction
+    from qgis.PyQt.QtCore import Qt
+    from qgis.PyQt.QtGui import QIcon
+    from qgis.PyQt.QtWidgets import QAction
     from qgis.core import QgsProject
     HAS_GUI = True
 except ImportError:
-    HAS_GUI = False
+    try:
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtGui import QIcon
+        from PyQt5.QtWidgets import QAction
+        HAS_GUI = False
+    except ImportError:
+        HAS_GUI = False
 
 from .dockwidget import AermodDockWidget
 

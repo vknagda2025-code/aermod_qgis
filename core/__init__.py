@@ -14,6 +14,7 @@ from .schema import (
     get_schema_fields,
     get_schema_field_names,
     validate_attributes,
+    get_effective_emission_rate,
 )
 from .met_converter import (
     excel_to_sfc_pfl,
@@ -44,6 +45,7 @@ __all__ = [
     "get_schema_fields",
     "get_schema_field_names",
     "validate_attributes",
+    "get_effective_emission_rate",
     "excel_to_sfc_pfl",
     "validate_met_excel",
     "MetValidationError",

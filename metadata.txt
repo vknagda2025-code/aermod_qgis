@@ -12,5 +12,5 @@ tags=air quality, aermod, dispersion, eia, meteorology, contours, emission, envi
 homepage=https://github.com/vknagda2025-code/aermod_qgis
 category=Analysis
 icon=icon.png
-experimental=False
+experimental=True
 deprecated=False

@@ -5,14 +5,16 @@ Tab 2: Source Layer creation & digitizing triggers (POINT, LINE, AREAPOLY, OPENP
 Tab 3: DEM configuration, AERMOD execution & contour visualization
 """
 
+from __future__ import annotations
+
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
-    from PyQt5.QtCore import Qt, pyqtSignal
-    from PyQt5.QtGui import QColor, QFont
-    from PyQt5.QtWidgets import (
+    from qgis.PyQt.QtCore import Qt
+    from qgis.PyQt.QtGui import QColor, QFont
+    from qgis.PyQt.QtWidgets import (
         QCheckBox,
         QComboBox,
         QDockWidget,
@@ -44,11 +46,35 @@ try:
     from qgis.gui import QgsFileWidget
     HAS_GUI = True
 except ImportError:
-    HAS_GUI = False
-    # Mock base class for headless environments
-    class QDockWidget:  # type: ignore
-        def __init__(self, *args, **kwargs):
-            pass
+    try:
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtGui import QColor, QFont
+        from PyQt5.QtWidgets import (
+            QCheckBox,
+            QComboBox,
+            QDockWidget,
+            QDoubleSpinBox,
+            QFileDialog,
+            QFormLayout,
+            QFrame,
+            QGroupBox,
+            QHBoxLayout,
+            QLabel,
+            QMessageBox,
+            QPushButton,
+            QScrollArea,
+            QSpinBox,
+            QTabWidget,
+            QTextEdit,
+            QVBoxLayout,
+            QWidget,
+        )
+        HAS_GUI = False
+    except ImportError:
+        HAS_GUI = False
+        class QDockWidget:  # type: ignore
+            def __init__(self, *args, **kwargs):
+                pass
 
 from .core.met_converter import excel_to_sfc_pfl
 from .core.aermod_runner import run_aermod_pipeline

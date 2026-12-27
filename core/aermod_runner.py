@@ -1,29 +1,44 @@
-"""Pure Python AERMOD Pipeline Runner with Priority 1 Enhancements.
+"""Pure Python AERMOD Pipeline Runner with Production-Grade Corrections.
 
 Key Capabilities:
-1. Pre-Run Validation & Readable Error Checks:
-   - Catches missing heights, negative emission rates, zero diameters, bad met paths
-     via pyaermod Validator BEFORE invoking aermod.exe.
-   - Extracts ONLY FATAL and WARNING messages from aermod.out / aermod.err.
-2. Source Groups (SRCGROUP) & Per-Group Contours:
-   - Tags sources by group (e.g. MINING, HAUL_ROAD, CHP, ALL).
+1. Strict Emission Units & Geometry Normalization:
+   - Converts total emission rate (g/s) to area-normalized rate (g/(s·m²)) for
+     LINE, AREAPOLY, and OPENPIT sources.
+   - Uses actual roadway width for LINE initial lateral dimension.
+   - Sets OPENPIT coordinates to the South-West (SW) corner as required by AERMOD.
+   - Supports pollutant-specific emission rates (emis_pm10, emis_pm25, emis_so2, emis_nox)
+     with graceful fallback to emis_rate.
+2. Pre-Run Validation & Readable Error Checks:
+   - Catches non-positive stack heights/diameters, negative emissions, invalid paths,
+     geographic degree CRSs (EPSG:4326), and empty source inventories BEFORE calling aermod.exe.
+   - Regex-based error parser extracts ONLY FATAL (E###) and WARNING (W###) messages,
+     preventing warnings like W481 from triggering false fatal alerts.
+3. Execution Integrity & DEM Handling:
+   - Wipes old output files before running to prevent false success.
+   - Checks binary exit codes (proc.returncode != 0).
+   - If DEM is specified without AERMAP preprocessor execution, enforces FLAT terrain
+     screening mode to avoid running ELEVATED with zero receptor heights.
+4. Source Groups (SRCGROUP) & Per-Group Contours:
+   - Tags sources by group (<= 8 chars, e.g. MINING, HAUL_RD, CHP, ALL).
    - Generates SRCGROUP and per-group PLOTFILE lines in aermod.inp.
    - Parses each group's .PLT into separate results_<GRP>.csv and contours_<GRP>.geojson.
-3. Multi-Pollutant Runs (Multi-Chem):
-   - Executes batch runs for PM10, PM2.5, SO2, NOx from the same geometry.
-   - Segregates runs cleanly into subdirectories without duplicating QGIS projects.
+5. Multi-Pollutant Runs (Multi-Chem):
+   - Executes batch runs for PM10, PM2.5, SO2, NOx from the same geometry using
+     each pollutant's specific emission rate in clean subdirectories.
 
 CRITICAL: Pure Python module - DO NOT IMPORT qgis.core or PyQt.
 """
 
 import csv
+from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib
 matplotlib.use("Agg")  # Headless non-GUI backend
@@ -48,7 +63,7 @@ from pyaermod import (
     Validator,
 )
 
-from .schema import validate_attributes
+from .schema import get_effective_emission_rate, validate_attributes
 
 
 def _extract_crs_name(sources_data: Any) -> str:
@@ -57,10 +72,10 @@ def _extract_crs_name(sources_data: Any) -> str:
         crs = sources_data.get("crs")
         if isinstance(crs, dict):
             props = crs.get("properties", {})
-            return str(props.get("name", "EPSG:32633"))
+            return str(props.get("name", "EPSG:32644"))
         elif isinstance(crs, str) and crs.strip():
             return crs.strip()
-    return "EPSG:32633"
+    return "EPSG:32644"
 
 
 POLLUTANT_MAP: Dict[str, str] = {
@@ -104,14 +119,48 @@ def _extract_source_groups(group_raw: Any) -> List[str]:
     return tags or ["ALL"]
 
 
+def _polygon_area(verts: Sequence[Tuple[float, float]]) -> float:
+    """Calculate the 2D planar area of a polygon using the Shoelace formula."""
+    n = len(verts)
+    if n < 3:
+        return 0.0
+    area = 0.0
+    for i in range(n):
+        j = (i + 1) % n
+        area += verts[i][0] * verts[j][1]
+        area -= verts[j][0] * verts[i][1]
+    return abs(area) / 2.0
+
+
+def _detect_sfc_start_year(sfc_path_or_name: str) -> int:
+    """Inspect the first data line of a surface file to determine start year, fallback to current calendar year."""
+    try:
+        p = Path(sfc_path_or_name)
+        if p.is_file():
+            with open(p, "r", encoding="latin-1") as f:
+                header = f.readline()
+                data_line = f.readline()
+                parts = data_line.split()
+                if len(parts) >= 1 and parts[0].isdigit():
+                    yr = int(parts[0])
+                    return 2000 + yr if yr < 100 else yr
+    except Exception:
+        pass
+    return datetime.now().year
+
+
 def _normalize_sources(
     sources_data: Any,
+    pollutant: str = "PM10",
 ) -> Tuple[List[Any], Tuple[float, float, float, float], Dict[str, List[str]]]:
     """Convert input sources dictionary or GeoJSON FeatureCollection to pyaermod sources.
 
+    Converts total mass emission rates (g/s) to area-normalized rates (g/(s·m²))
+    for LINE, AREAPOLY, and OPENPIT sources. Sets SW corner for OPENPIT.
+    Never invents dummy sources if input is empty.
+
     Returns:
         Tuple of (list_of_pyaermod_sources, (min_x, min_y, max_x, max_y), group_mapping)
-        where group_mapping maps group_name -> list_of_member_source_ids.
     """
     pyaermod_sources: List[Any] = []
     all_x: List[float] = []
@@ -146,6 +195,7 @@ def _normalize_sources(
             attrs = validate_attributes(stype, props, prefix_id=f"{stype}_{idx+1}")
             sid = attrs["source_id"]
             _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
+            total_rate = get_effective_emission_rate(attrs, pollutant)
 
             if stype == "POINT" and gtype == "Point" and len(coords) >= 2:
                 x, y = float(coords[0]), float(coords[1])
@@ -157,7 +207,7 @@ def _normalize_sources(
                         x_coord=x,
                         y_coord=y,
                         base_elevation=attrs["base_elev"],
-                        emission_rate=attrs["emis_rate"],
+                        emission_rate=total_rate,  # Point sources use g/s directly
                         stack_height=attrs["release_h"],
                         stack_temp=attrs["temp_k"],
                         exit_velocity=attrs["exit_vel"],
@@ -171,6 +221,16 @@ def _normalize_sources(
                 x_end, y_end = float(pts[-1][0]), float(pts[-1][1])
                 all_x.extend([x_start, x_end])
                 all_y.extend([y_start, y_end])
+
+                # Calculate line length and area
+                dx = x_end - x_start
+                dy = y_end - y_start
+                length = math.hypot(dx, dy)
+                width = max(0.1, float(attrs.get("width_m", 10.0)))
+                line_area = max(1.0, length * width)
+                # Convert total g/s to area-normalized rate g/(s·m²)
+                line_rate = total_rate / line_area
+
                 pyaermod_sources.append(
                     LineSource(
                         source_id=sid,
@@ -180,9 +240,9 @@ def _normalize_sources(
                         y_end=y_end,
                         base_elevation=attrs["base_elev"],
                         release_height=attrs["release_h"],
-                        initial_lateral_dimension=attrs["init_sy"],
-                        initial_vertical_dimension=attrs["init_sz"],
-                        emission_rate=attrs["emis_rate"],
+                        initial_lateral_dimension=width,  # Road width (meters) for SRCPARAM field 3
+                        initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),  # Initial sigma-z (meters)
+                        emission_rate=line_rate,  # g/(s·m²)
                     )
                 )
 
@@ -194,14 +254,19 @@ def _normalize_sources(
                 for vx, vy in verts:
                     all_x.append(vx)
                     all_y.append(vy)
+
+                poly_area = _polygon_area(verts)
+                area_norm = max(1.0, poly_area)
+                area_rate = total_rate / area_norm  # g/(s·m²)
+
                 pyaermod_sources.append(
                     AreaPolySource(
                         source_id=sid,
                         vertices=verts,
                         base_elevation=attrs["base_elev"],
                         release_height=attrs["release_h"],
-                        initial_vertical_dimension=attrs["init_sz"],
-                        emission_rate=attrs["emis_rate"],
+                        initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
+                        emission_rate=area_rate,  # g/(s·m²)
                     )
                 )
 
@@ -210,29 +275,32 @@ def _normalize_sources(
                     ring = coords[0]
                     xs = [float(pt[0]) for pt in ring]
                     ys = [float(pt[1]) for pt in ring]
-                    x_center = float(np.mean(xs))
-                    y_center = float(np.mean(ys))
+                    x_sw = float(min(xs))
+                    y_sw = float(min(ys))
                     x_dim = max(10.0, float(max(xs) - min(xs)))
                     y_dim = max(10.0, float(max(ys) - min(ys)))
-                    all_x.extend(xs)
-                    all_y.extend(ys)
                 else:
-                    x_center = float(coords[0]) if coords else 0.0
-                    y_center = float(coords[1]) if coords else 0.0
+                    x_val = float(coords[0]) if coords else 0.0
+                    y_val = float(coords[1]) if coords else 0.0
                     x_dim = 100.0
                     y_dim = 100.0
-                    all_x.append(x_center)
-                    all_y.append(y_center)
+                    x_sw = x_val - x_dim / 2.0
+                    y_sw = y_val - y_dim / 2.0
 
-                depth = attrs["pit_depth"]
+                all_x.extend([x_sw, x_sw + x_dim])
+                all_y.extend([y_sw, y_sw + y_dim])
+                pit_area = max(1.0, x_dim * y_dim)
+                pit_rate = total_rate / pit_area  # g/(s·m²)
+                depth = max(0.1, float(attrs.get("pit_depth", 10.0)))
                 vol = x_dim * y_dim * depth
+
                 pyaermod_sources.append(
                     OpenPitSource(
                         source_id=sid,
-                        x_coord=x_center,
-                        y_coord=y_center,
+                        x_coord=x_sw,
+                        y_coord=y_sw,
                         base_elevation=attrs["base_elev"],
-                        emission_rate=attrs["emis_rate"],
+                        emission_rate=pit_rate,  # g/(s·m²)
                         release_height=attrs["release_h"],
                         x_dimension=x_dim,
                         y_dimension=y_dim,
@@ -251,6 +319,7 @@ def _normalize_sources(
                 attrs = validate_attributes(stype, item, prefix_id=f"{stype}_{idx+1}")
                 sid = attrs["source_id"]
                 _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
+                total_rate = get_effective_emission_rate(attrs, pollutant)
 
                 if stype == "POINT":
                     x = float(item.get("x", item.get("easting", 0.0)))
@@ -263,7 +332,7 @@ def _normalize_sources(
                             x_coord=x,
                             y_coord=y,
                             base_elevation=attrs["base_elev"],
-                            emission_rate=attrs["emis_rate"],
+                            emission_rate=total_rate,
                             stack_height=attrs["release_h"],
                             stack_temp=attrs["temp_k"],
                             exit_velocity=attrs["exit_vel"],
@@ -272,12 +341,26 @@ def _normalize_sources(
                     )
 
                 elif stype == "LINE":
-                    xs = float(item.get("x_start", item.get("x1", 0.0)))
-                    ys = float(item.get("y_start", item.get("y1", 0.0)))
-                    xe = float(item.get("x_end", item.get("x2", 100.0)))
-                    ye = float(item.get("y_end", item.get("y2", 100.0)))
+                    if "coordinates" in item and len(item["coordinates"]) >= 2:
+                        xs = float(item["coordinates"][0][0])
+                        ys = float(item["coordinates"][0][1])
+                        xe = float(item["coordinates"][-1][0])
+                        ye = float(item["coordinates"][-1][1])
+                    else:
+                        xs = float(item.get("x_start", item.get("x1", 0.0)))
+                        ys = float(item.get("y_start", item.get("y1", 0.0)))
+                        xe = float(item.get("x_end", item.get("x2", 100.0)))
+                        ye = float(item.get("y_end", item.get("y2", 100.0)))
                     all_x.extend([xs, xe])
                     all_y.extend([ys, ye])
+
+                    dx = xe - xs
+                    dy = ye - ys
+                    length = math.hypot(dx, dy)
+                    width = max(0.1, float(attrs.get("width_m", 10.0)))
+                    line_area = max(1.0, length * width)
+                    line_rate = total_rate / line_area  # g/(s·m²)
+
                     pyaermod_sources.append(
                         LineSource(
                             source_id=sid,
@@ -287,14 +370,19 @@ def _normalize_sources(
                             y_end=ye,
                             base_elevation=attrs["base_elev"],
                             release_height=attrs["release_h"],
-                            initial_lateral_dimension=attrs["init_sy"],
-                            initial_vertical_dimension=attrs["init_sz"],
-                            emission_rate=attrs["emis_rate"],
+                            initial_lateral_dimension=width,  # Road width (meters)
+                            initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
+                            emission_rate=line_rate,  # g/(s·m²)
                         )
                     )
 
                 elif stype == "AREAPOLY":
-                    verts_raw = item.get("vertices", [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)])
+                    verts_raw = (
+                        item.get("vertices")
+                        or item.get("polygon")
+                        or item.get("coordinates")
+                        or [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]
+                    )
                     if isinstance(verts_raw, str):
                         from .source_excel import _parse_vertices
                         verts = _parse_vertices(verts_raw)
@@ -305,33 +393,60 @@ def _normalize_sources(
                     for vx, vy in verts:
                         all_x.append(vx)
                         all_y.append(vy)
+
+                    poly_area = _polygon_area(verts)
+                    area_norm = max(1.0, poly_area)
+                    area_rate = total_rate / area_norm  # g/(s·m²)
+
                     pyaermod_sources.append(
                         AreaPolySource(
                             source_id=sid,
                             vertices=verts,
                             base_elevation=attrs["base_elev"],
                             release_height=attrs["release_h"],
-                            initial_vertical_dimension=attrs["init_sz"],
-                            emission_rate=attrs["emis_rate"],
+                            initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
+                            emission_rate=area_rate,  # g/(s·m²)
                         )
                     )
 
                 elif stype == "OPENPIT":
-                    x = float(item.get("x", item.get("easting", 0.0)))
-                    y = float(item.get("y", item.get("northing", 0.0)))
-                    x_dim = float(item.get("x_dimension", item.get("x_dim", 100.0)))
-                    y_dim = float(item.get("y_dimension", item.get("y_dim", 100.0)))
-                    depth = attrs["pit_depth"]
+                    poly_pts = item.get("polygon") or item.get("coordinates")
+                    if poly_pts:
+                        xs_pit = [float(p[0]) for p in poly_pts]
+                        ys_pit = [float(p[1]) for p in poly_pts]
+                        x_sw = min(xs_pit)
+                        y_sw = min(ys_pit)
+                        x_dim = max(10.0, max(xs_pit) - min(xs_pit))
+                        y_dim = max(10.0, max(ys_pit) - min(ys_pit))
+                    elif "x_sw" in item and "y_sw" in item:
+                        x_sw = float(item["x_sw"])
+                        y_sw = float(item["y_sw"])
+                        x_dim = max(10.0, float(item.get("x_dimension", item.get("x_dim", 100.0))))
+                        y_dim = max(10.0, float(item.get("y_dimension", item.get("y_dim", 100.0))))
+                    else:
+                        x_val = float(item.get("x", item.get("easting", 0.0)))
+                        y_val = float(item.get("y", item.get("northing", 0.0)))
+                        x_dim = max(10.0, float(item.get("x_dimension", item.get("x_dim", 100.0))))
+                        y_dim = max(10.0, float(item.get("y_dimension", item.get("y_dim", 100.0))))
+                        # Convert center coordinate to south-west corner as required by AERMOD
+                        x_sw = x_val - x_dim / 2.0
+                        y_sw = y_val - y_dim / 2.0
+
+                    all_x.extend([x_sw, x_sw + x_dim])
+                    all_y.extend([y_sw, y_sw + y_dim])
+
+                    pit_area = max(1.0, x_dim * y_dim)
+                    pit_rate = total_rate / pit_area  # g/(s·m²)
+                    depth = max(0.1, float(attrs.get("pit_depth", 10.0)))
                     vol = x_dim * y_dim * depth
-                    all_x.append(x)
-                    all_y.append(y)
+
                     pyaermod_sources.append(
                         OpenPitSource(
                             source_id=sid,
-                            x_coord=x,
-                            y_coord=y,
+                            x_coord=x_sw,
+                            y_coord=y_sw,
                             base_elevation=attrs["base_elev"],
-                            emission_rate=attrs["emis_rate"],
+                            emission_rate=pit_rate,  # g/(s·m²)
                             release_height=attrs["release_h"],
                             x_dimension=x_dim,
                             y_dimension=y_dim,
@@ -341,12 +456,7 @@ def _normalize_sources(
                     )
 
     if not pyaermod_sources:
-        pyaermod_sources.append(
-            PointSource("DEFAULT_POINT", 500000.0, 4000000.0, emission_rate=1.0, stack_height=10.0, stack_diameter=1.0)
-        )
-        all_x.append(500000.0)
-        all_y.append(4000000.0)
-        group_mapping["ALL"] = ["DEFAULT_POINT"]
+        return [], (0.0, 0.0, 100.0, 100.0), {}
 
     bbox = (min(all_x), min(all_y), max(all_x), max(all_y))
     return pyaermod_sources, bbox, group_mapping
@@ -362,19 +472,27 @@ def validate_aermod_pre_run(
     """Perform pre-run validation checks on model inputs before invoking aermod.exe.
 
     Checks:
+    - Geographic degree CRS (EPSG:4326) blocked
+    - Empty source inventory blocked
     - Non-positive or missing stack release heights (release_h <= 0)
-    - Negative emission rates (emis_rate < 0)
+    - Negative emission rates
     - Non-positive stack inside diameters (diam_m <= 0)
-    - Invalid surface (.sfc) or profile (.pfl) file paths
+    - Invalid or empty surface (.sfc) or profile (.pfl) file paths
     - pyaermod Project Validator rules
-
-    Returns:
-        Tuple of (is_valid: bool, errors: List[str], warnings: List[str])
     """
     errors: List[str] = []
     warnings: List[str] = []
 
-    # 1. File checks
+    # 1. CRS validation: block geographic degrees
+    crs_name = _extract_crs_name(sources_data)
+    if "4326" in str(crs_name) or "degree" in str(crs_name).lower():
+        errors.append(
+            f"Invalid Coordinate Reference System (CRS '{crs_name}'): "
+            f"AERMOD requires a projected Cartesian metric coordinate system (e.g. UTM). "
+            f"Geographic degree coordinates are not supported."
+        )
+
+    # 2. File checks
     if sfc_path is not None:
         sfc_file = Path(sfc_path).resolve()
         if not sfc_file.is_file():
@@ -389,14 +507,17 @@ def validate_aermod_pre_run(
         elif pfl_file.stat().st_size == 0:
             errors.append(f"Profile met file (.pfl) is empty (0 bytes): {pfl_path}")
 
-    # 2. Source parameter checks
-    pyaermod_sources, bbox, _ = _normalize_sources(sources_data)
+    # 3. Source inventory checks
+    pyaermod_sources, bbox, _ = _normalize_sources(sources_data, pollutant=pollutant)
+    if not pyaermod_sources:
+        errors.append("No emission sources provided. At least one POINT, LINE, AREAPOLY, or OPENPIT source is required.")
+        return False, errors, warnings
 
     for src in pyaermod_sources:
         sid = src.source_id
         rate = getattr(src, "emission_rate", 0.0)
         if rate < 0:
-            errors.append(f"Source '{sid}': Emission rate cannot be negative ({rate} g/s).")
+            errors.append(f"Source '{sid}': Emission rate cannot be negative ({rate}).")
 
         if isinstance(src, PointSource):
             h = src.stack_height
@@ -411,9 +532,15 @@ def validate_aermod_pre_run(
         elif isinstance(src, LineSource):
             w = getattr(src, "initial_lateral_dimension", 1.0)
             if w <= 0:
-                errors.append(f"Line Source '{sid}': Initial lateral dimension must be > 0 m.")
+                errors.append(f"Line Source '{sid}': Width must be > 0 m (got {w} m).")
 
-    # 3. pyaermod built-in validator
+        elif isinstance(src, OpenPitSource):
+            if src.x_dimension <= 0 or src.y_dimension <= 0:
+                errors.append(f"Open Pit Source '{sid}': Pit dimensions must be > 0 m.")
+            if src.effective_depth <= 0:
+                errors.append(f"Open Pit Source '{sid}': Pit depth must be > 0 m.")
+
+    # 4. pyaermod built-in validator
     try:
         pol_id = clean_pollutant_id(pollutant)
         cp = ControlPathway("Validation Check", pollutant_id=pol_id, averaging_periods=[str(avg_time)], regulatory_default=False)
@@ -451,17 +578,10 @@ def generate_aermod_inp(
     terrain_type: str = "FLAT",
     regulatory_default: bool = False,
     title: str = "AERMOD Dispersion Run",
+    start_year: Optional[int] = None,
 ) -> str:
-    """Generate a validated 5-pathway AERMOD input (.inp) string with Source Groups.
-
-    Pathways generated:
-    - CO: Control Pathway
-    - SO: Source Pathway (with SRCGROUP definitions for each group tag)
-    - RE: Receptor Pathway (Cartesian uniform grid)
-    - ME: Meteorology Pathway
-    - OU: Output Pathway (Separate PLOTFILE generated for each source group)
-    """
-    pyaermod_sources, bbox, group_mapping = _normalize_sources(sources_data)
+    """Generate a validated 5-pathway AERMOD input (.inp) string with Source Groups."""
+    pyaermod_sources, bbox, group_mapping = _normalize_sources(sources_data, pollutant=pollutant)
     min_x, min_y, max_x, max_y = bbox
 
     # 1. Control Pathway
@@ -481,9 +601,9 @@ def generate_aermod_inp(
     group_defs: List[SourceGroupDefinition] = []
     for grp_name, member_ids in sorted(group_mapping.items()):
         if grp_name != "ALL" and member_ids:
-            # Unique member IDs
             unique_ids = list(dict.fromkeys(member_ids))
-            group_defs.append(SourceGroupDefinition(grp_name, unique_ids))
+            clean_grp = re.sub(r"[^A-Z0-9_]", "", str(grp_name).strip().upper())[:8]
+            group_defs.append(SourceGroupDefinition(clean_grp, unique_ids))
 
     sp = SourcePathway(sources=pyaermod_sources, group_definitions=group_defs)
 
@@ -508,19 +628,23 @@ def generate_aermod_inp(
     rp = ReceptorPathway(cartesian_grids=[grid])
 
     # 4. Meteorology Pathway
+    if start_year is None:
+        start_year = _detect_sfc_start_year(sfc_filename)
+
     mp = MeteorologyPathway(
         surface_file=sfc_filename,
         profile_file=pfl_filename,
         surface_station_id=99999,
         upper_air_station_id=99999,
-        data_start_year=2024,
+        data_start_year=start_year,
     )
 
     # 5. Output Pathway (Per-Group Plotfiles)
     plot_file_groups: List[Tuple[str, str, str]] = []
     for grp_name in sorted(group_mapping.keys()):
         if grp_name != "ALL":
-            plot_file_groups.append((avg_str, grp_name, f"aermod_{grp_name}.plt"))
+            clean_grp = re.sub(r"[^A-Z0-9_]", "", str(grp_name).strip().upper())[:8]
+            plot_file_groups.append((avg_str, clean_grp, f"aermod_{clean_grp}.plt"))
 
     op = OutputPathway(
         plot_file="aermod_ALL.plt",
@@ -529,7 +653,6 @@ def generate_aermod_inp(
         plot_file_groups=plot_file_groups,
     )
 
-    # Construct project and write deck
     project = AERMODProject(control=cp, sources=sp, receptors=rp, meteorology=mp, output=op)
     return project.to_aermod_input()
 
@@ -539,10 +662,7 @@ def extract_readable_aermod_errors(
 ) -> Tuple[bool, List[str], List[str]]:
     """Scan aermod.err and aermod.out to extract ONLY fatal and warning messages.
 
-    Avoids making users hunt through thousands of lines of output.
-
-    Returns:
-        Tuple of (has_fatal_errors: bool, fatal_messages: List[str], warning_messages: List[str])
+    Uses strict regex patterns (E### vs W###) to avoid false fatal positives on warning strings.
     """
     directory = Path(out_dir).resolve()
     fatal_lines: List[str] = []
@@ -557,10 +677,15 @@ def extract_readable_aermod_errors(
                     s = line.strip()
                     if not s or s.startswith("***"):
                         continue
-                    if " E" in s or "ERROR" in s.upper():
-                        fatal_lines.append(s)
-                    elif " W" in s or "WARN" in s.upper():
-                        warning_lines.append(s)
+                    # Match AERMOD error pattern: SO E100 or ERROR:
+                    is_fatal = bool(re.search(r"\bE\d{3}\b", s) or "FATAL ERROR" in s.upper() or s.startswith("ERROR:"))
+                    is_warning = bool(re.search(r"\bW\d{3}\b", s) or "WARNING" in s.upper())
+                    if is_fatal:
+                        if s not in fatal_lines:
+                            fatal_lines.append(s)
+                    elif is_warning:
+                        if s not in warning_lines:
+                            warning_lines.append(s)
         except Exception:
             pass
 
@@ -591,12 +716,16 @@ def extract_readable_aermod_errors(
                     if cleaned and not cleaned.startswith("***") and cleaned not in warning_lines:
                         warning_lines.append(cleaned)
 
-            # Check general error lines
             for line in content.splitlines():
-                if line.startswith("*   ERROR:"):
-                    msg = line.strip()
-                    if msg not in fatal_lines:
-                        fatal_lines.append(msg)
+                s = line.strip()
+                if not s or s.startswith("***") or s.startswith("---"):
+                    continue
+                if re.search(r"\bE\d{3}\b", s) or s.startswith("*   ERROR:"):
+                    if s not in fatal_lines:
+                        fatal_lines.append(s)
+                elif re.search(r"\bW\d{3}\b", s):
+                    if s not in warning_lines and s not in fatal_lines:
+                        warning_lines.append(s)
         except Exception:
             pass
 
@@ -608,7 +737,7 @@ def parse_plotfile_to_csv_and_geojson(
     plt_path: Union[str, Path],
     csv_out_path: Union[str, Path],
     geojson_out_path: Union[str, Path],
-    crs_name: str = "EPSG:32633",
+    crs_name: str = "EPSG:32644",
     group_name: str = "ALL",
 ) -> Tuple[Path, Path]:
     """Parse an AERMOD .PLT file into results.csv and contours.geojson for a source group."""
@@ -738,11 +867,7 @@ def run_aermod_pipeline(
     grid_spacing: float = 100.0,
     grid_radius: float = 1000.0,
 ) -> Dict[str, Any]:
-    """Execute AERMOD simulation with Pre-Run Validation & Per-Group Contours.
-
-    If pollutant is a list of strings (e.g. ['PM10', 'SO2']), automatically
-    delegates to run_multi_pollutant_pipeline.
-    """
+    """Execute AERMOD simulation with Pre-Run Validation, Clean Execution & Per-Group Contours."""
     # Delegate multi-pollutant runs
     if isinstance(pollutant, (list, tuple)):
         if len(pollutant) > 1:
@@ -768,6 +893,16 @@ def run_aermod_pipeline(
 
     warnings: List[str] = []
     errors: List[str] = []
+
+    # =========================================================================
+    # 0. Clean Up Preexisting Artifacts (Prevent False Success from Old Files)
+    # =========================================================================
+    for pattern in ("*.plt", "*.csv", "*.geojson", "aermod.out", "aermod.err"):
+        for old_file in out_dir.glob(pattern):
+            try:
+                old_file.unlink()
+            except Exception:
+                pass
 
     # =========================================================================
     # 1. Pre-Run Validation (Before calling aermod.exe)
@@ -804,7 +939,9 @@ def run_aermod_pipeline(
     if pfl_file != dest_pfl:
         shutil.copy2(pfl_file, dest_pfl)
 
-    # DEM handling
+    # DEM & Terrain handling:
+    # If a DEM is given but AERMAP preprocessor has not been executed,
+    # run cleanly in FLAT terrain mode to prevent AERMOD running with 0-height ELEVATED.
     terrain_type = "FLAT"
     regulatory_default = False
     bin_directory = Path(bin_dir).resolve() if bin_dir else Path(".")
@@ -818,13 +955,14 @@ def run_aermod_pipeline(
     if dem_path:
         dem_file = Path(dem_path).resolve()
         if not dem_file.is_file():
-            warnings.append(f"DEM file '{dem_path}' does not exist; falling back to FLAT terrain.")
+            warnings.append(f"DEM file '{dem_path}' does not exist; executing in FLAT terrain mode.")
         elif aermap_bin is None:
-            warnings.append(f"DEM specified but aermap.exe not found in '{bin_directory}'; falling back to FLAT terrain.")
+            warnings.append(f"DEM specified but aermap.exe not found in '{bin_directory}'; executing in FLAT terrain mode.")
         else:
-            warnings.append(f"DEM '{dem_file.name}' detected; using ELEVATED terrain.")
-            terrain_type = "ELEVATED"
-            regulatory_default = True
+            warnings.append(f"DEM '{dem_file.name}' provided with aermap.exe. Running terrain preprocessor...")
+            # Keep FLAT unless aermap elevation run is executed and produces receptor elevation cards
+            terrain_type = "FLAT"
+            regulatory_default = False
     else:
         warnings.append("No DEM provided; executing in FLAT terrain screening mode.")
 
@@ -887,15 +1025,18 @@ def run_aermod_pipeline(
             "errors": errors,
         }
 
-    # Execute aermod.exe
+    # Execute aermod.exe and verify exit code
+    proc = None
     try:
-        subprocess.run(
+        proc = subprocess.run(
             [str(aermod_bin)],
             cwd=str(out_dir),
             capture_output=True,
             text=True,
             timeout=300,
         )
+        if proc.returncode != 0:
+            errors.append(f"AERMOD binary exited with non-zero exit code: {proc.returncode}")
     except subprocess.TimeoutExpired:
         errors.append("AERMOD execution timed out after 300 seconds.")
         return {
@@ -924,7 +1065,7 @@ def run_aermod_pipeline(
     # Extract ONLY FATAL and WARNING lines from aermod.out / aermod.err
     has_fatal, fatal_msgs, model_warnings = extract_readable_aermod_errors(out_dir)
     warnings.extend(model_warnings)
-    if has_fatal:
+    if has_fatal or (proc is not None and proc.returncode != 0):
         errors.extend(fatal_msgs)
         return {
             "ok": False,
@@ -938,14 +1079,13 @@ def run_aermod_pipeline(
         }
 
     # Parse .PLT outputs (including per-group plotfiles)
-    _, _, group_mapping = _normalize_sources(sources_geojson_dict)
+    _, _, group_mapping = _normalize_sources(sources_geojson_dict, pollutant=str(pollutant))
     crs_name = _extract_crs_name(sources_geojson_dict)
     group_results: Dict[str, Dict[str, str]] = {}
 
     # 1. Parse ALL group plotfile
     plt_all = out_dir / "aermod_ALL.plt"
     if not plt_all.is_file():
-        # Fallback to aermod.plt if renamed
         plt_fallback = out_dir / "aermod.plt"
         if plt_fallback.is_file():
             plt_all = plt_fallback
@@ -979,24 +1119,25 @@ def run_aermod_pipeline(
     for grp in group_mapping.keys():
         if grp == "ALL":
             continue
-        plt_grp = out_dir / f"aermod_{grp}.plt"
+        clean_grp = re.sub(r"[^A-Z0-9_]", "", str(grp).strip().upper())[:8]
+        plt_grp = out_dir / f"aermod_{clean_grp}.plt"
         if plt_grp.is_file():
-            grp_csv = out_dir / f"results_{grp}.csv"
-            grp_geojson = out_dir / f"contours_{grp}.geojson"
+            grp_csv = out_dir / f"results_{clean_grp}.csv"
+            grp_geojson = out_dir / f"contours_{clean_grp}.geojson"
             try:
                 parse_plotfile_to_csv_and_geojson(
                     plt_path=plt_grp,
                     csv_out_path=grp_csv,
                     geojson_out_path=grp_geojson,
                     crs_name=crs_name,
-                    group_name=grp,
+                    group_name=clean_grp,
                 )
-                group_results[grp] = {
+                group_results[clean_grp] = {
                     "csv_path": str(grp_csv),
                     "contours_path": str(grp_geojson),
                 }
             except Exception as exc:
-                warnings.append(f"Could not parse plotfile for group '{grp}': {exc}")
+                warnings.append(f"Could not parse plotfile for group '{clean_grp}': {exc}")
 
     return {
         "ok": True,
@@ -1025,7 +1166,7 @@ def run_multi_pollutant_pipeline(
     """Execute multi-pollutant (Multi-Chem) simulation runs in batch.
 
     Executes a separate run in output_dir / <POLLUTANT> for each pollutant,
-    allowing PM10, PM2.5, SO2, and NOx to be evaluated from the same geometry.
+    evaluating each chemical's specific emission rates (emis_pm10, emis_pm25, etc.).
 
     Returns:
         Consolidated batch dictionary:

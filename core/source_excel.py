@@ -19,7 +19,7 @@ from .schema import SCHEMAS, get_schema_fields, validate_attributes
 # Template example rows when an exported layer is empty
 SAMPLE_ROWS: Dict[str, Dict[str, Any]] = {
     "POINT": {
-        "source_id": "STACK_01",
+        "source_id": "SAMPLE_STACK",
         "src_group": "ALL",
         "x": 500000.0,
         "y": 4000000.0,
@@ -31,7 +31,7 @@ SAMPLE_ROWS: Dict[str, Dict[str, Any]] = {
         "base_elev": 0.0,
     },
     "LINE": {
-        "source_id": "ROAD_HAUL",
+        "source_id": "SAMPLE_ROAD",
         "src_group": "HAUL_RD",
         "x_start": 500100.0,
         "y_start": 4000100.0,
@@ -45,7 +45,7 @@ SAMPLE_ROWS: Dict[str, Dict[str, Any]] = {
         "base_elev": 0.0,
     },
     "AREAPOLY": {
-        "source_id": "COAL_PILE",
+        "source_id": "SAMPLE_AREA",
         "src_group": "MINING",
         "vertices": "499500,3999500; 499800,3999500; 499800,3999800; 499500,3999800",
         "emis_rate": 1.5,
@@ -54,7 +54,7 @@ SAMPLE_ROWS: Dict[str, Dict[str, Any]] = {
         "base_elev": 0.0,
     },
     "OPENPIT": {
-        "source_id": "PIT_SOUTH",
+        "source_id": "SAMPLE_PIT",
         "src_group": "MINING",
         "x": 501000.0,
         "y": 4001000.0,
@@ -107,7 +107,7 @@ def _parse_vertices(val: Any) -> List[Tuple[float, float]]:
 def export_sources_to_excel(
     sources_data: Dict[str, Any],
     out_xlsx_path: Union[str, Path],
-    include_samples_if_empty: bool = True,
+    include_samples_if_empty: bool = False,
 ) -> Path:
     """Export standardized sources dictionary to a multi-sheet Excel workbook.
 
@@ -246,6 +246,9 @@ def import_sources_from_excel(xlsx_path: Union[str, Path]) -> Dict[str, Any]:
             row_dict = row.to_dict()
             # Clean nan values
             cleaned_row = {k: v for k, v in row_dict.items() if pd.notna(v)}
+            raw_sid = str(cleaned_row.get("source_id", "")).strip().upper()
+            if not raw_sid or raw_sid.startswith("SAMPLE_"):
+                continue
             attrs = validate_attributes(target_stype, cleaned_row, prefix_id=f"{target_stype}_{idx+1}")
 
             if target_stype == "POINT":
