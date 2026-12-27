@@ -649,7 +649,7 @@ def test_run_multi_pollutant_pipeline_batch_directory_structure(tmp_path: Path):
     pollutants = ["PM10", "PM2.5", "SO2", "NOx"]
 
     batch_result = run_multi_pollutant_pipeline(
-        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100}]},
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0}]},
         sfc_path=sfc_dummy,
         pfl_path=pfl_dummy,
         dem_path=None,
@@ -686,7 +686,7 @@ def test_run_aermod_pipeline_graceful_missing_binary(tmp_path: Path):
     run_dir = tmp_path / "run"
 
     status = run_aermod_pipeline(
-        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100}]},
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0}]},
         sfc_path=sfc_dummy,
         pfl_path=pfl_dummy,
         dem_path=None,
@@ -807,19 +807,27 @@ def test_emission_units_area_normalization():
 
 def test_pollutant_specific_emission_rates():
     """Item 5: Verify pollutant-specific emission rates override general rate and fall back gracefully."""
-    # 1. Unit helper verification
+    # 1. Unit helper verification: negative rate is preserved so validator catches it
     attrs = {
         "emis_rate": 10.0,
         "emis_pm10": 2.5,
         "emis_pm25": 1.2,
-        "emis_so2": -1.0,  # Negative -> fallback to emis_rate
+        "emis_so2": -1.0,  # Negative -> preserved, NOT silently replaced by emis_rate
         "emis_nox": 8.0,
     }
     assert get_effective_emission_rate(attrs, "PM10") == 2.5
     assert get_effective_emission_rate(attrs, "PM2.5") == 1.2
     assert get_effective_emission_rate(attrs, "PM25") == 1.2
-    assert get_effective_emission_rate(attrs, "SO2") == 10.0
+    assert get_effective_emission_rate(attrs, "SO2") == -1.0  # Preserves negative
     assert get_effective_emission_rate(attrs, "NOX") == 8.0
+
+    # Fallback to general emis_rate only when pollutant rate is missing/None
+    attrs_fallback = {"emis_rate": 10.0, "emis_pm10": 2.5}
+    assert get_effective_emission_rate(attrs_fallback, "SO2") == 10.0
+
+    # Returns None when neither pollutant rate nor general emis_rate is defined
+    attrs_none = {"emis_pm10": 2.5}
+    assert get_effective_emission_rate(attrs_none, "SO2") is None
 
     # 2. Deck generation verification with pollutant-specific rate
     sources = {
@@ -858,14 +866,14 @@ def test_dem_fallback_to_flat_when_aermap_absent(tmp_path: Path):
     dem_dummy.write_text("DUMMY DEM")
 
     res = run_aermod_pipeline(
-        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100}]},
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0}]},
         sfc_path=sfc_dummy,
         pfl_path=pfl_dummy,
         dem_path=dem_dummy,
         output_dir=tmp_path / "flat_run",
         bin_dir=tmp_path / "empty_bin",
     )
-    assert any("executing in FLAT terrain mode" in w for w in res["warnings"])
+    assert any("FLAT terrain" in w for w in res["warnings"])
     inp_content = (tmp_path / "flat_run" / "aermod.inp").read_text()
     assert "ELEV DFAULT" not in inp_content
 
@@ -948,22 +956,39 @@ def test_error_parser_does_not_flag_w481_as_fatal(tmp_path: Path):
 
 
 def test_cloud_cover_oktas_to_tenths(tmp_path: Path):
-    """Verify that cloud cover in oktas (0-8) scales so 8 oktas becomes 10 tenths."""
+    """Verify that cloud cover in oktas (0-8) scales so 8 oktas becomes 10 tenths,
+    and tenths (e.g. 7 tenths) are preserved as 7 tenths without false scaling."""
     dates = pd.date_range("2024-01-01 00:00:00", periods=24, freq="h")
-    df = pd.DataFrame({
+
+    # 1. Column with explicit oktas header
+    df_oktas = pd.DataFrame({
         "datetime": dates,
         "wd": [180.0] * 24,
         "ws": [3.0] * 24,
         "temp_c": [20.0] * 24,
         "rh": [60.0] * 24,
-        "cloud": [8.0] * 24,  # 8 oktas = overcast
+        "cloud (oktas)": [8.0] * 24,  # 8 oktas = overcast
     })
-    xlsx_path = tmp_path / "met_oktas.xlsx"
-    df.to_excel(xlsx_path, index=False)
-    sfc_path, _ = excel_to_sfc_pfl(xlsx_path, tmp_path / "met_out", lat=20.0, lon=78.0)
+    xlsx_oktas = tmp_path / "met_oktas.xlsx"
+    df_oktas.to_excel(xlsx_oktas, index=False)
+    sfc_path, _ = excel_to_sfc_pfl(xlsx_oktas, tmp_path / "met_out_oktas", lat=20.0, lon=78.0)
     sfc_parsed = read_surface_file(sfc_path)
-    # 8 oktas must be converted to 10 tenths (overcast in AERMOD)
     assert (sfc_parsed["data"]["ccvr"] == 10).all()
+
+    # 2. Column with 'cloud cover (tenths)' having value 7 tenths: must STAY 7 (not become 9!)
+    df_tenths = pd.DataFrame({
+        "datetime": dates,
+        "wd": [180.0] * 24,
+        "ws": [3.0] * 24,
+        "temp_c": [20.0] * 24,
+        "rh": [60.0] * 24,
+        "cloud cover (tenths)": [7.0] * 24,
+    })
+    xlsx_tenths = tmp_path / "met_tenths.xlsx"
+    df_tenths.to_excel(xlsx_tenths, index=False)
+    sfc_path_t, _ = excel_to_sfc_pfl(xlsx_tenths, tmp_path / "met_out_tenths", lat=20.0, lon=78.0)
+    sfc_parsed_t = read_surface_file(sfc_path_t)
+    assert (sfc_parsed_t["data"]["ccvr"] == 7).all()
 
 
 def test_dayfirst_date_parsing():
@@ -986,3 +1011,194 @@ def test_dayfirst_date_parsing():
     assert d0.day == 1
     assert d0.month == 12
     assert d0.year == 2025
+
+
+def test_pipeline_does_not_delete_user_files(tmp_path: Path):
+    """Verify that user files (e.g. mine_boundary.geojson, baseline_aaq.csv) are NEVER deleted."""
+    out_dir = tmp_path / "run_folder"
+    out_dir.mkdir()
+
+    # Create user files in the output directory
+    user_csv = out_dir / "baseline_aaq.csv"
+    user_geojson = out_dir / "mine_boundary.geojson"
+    user_csv.write_text("site,pm10,so2\nA,45,12\n")
+    user_geojson.write_text('{"type": "FeatureCollection", "features": []}')
+
+    sfc_dummy = tmp_path / "site.sfc"
+    pfl_dummy = tmp_path / "site.pfl"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+
+    # 1. Run pipeline where validation fails (e.g. negative rate)
+    bad_sources = {
+        "POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": -5.0}]
+    }
+    res_fail = run_aermod_pipeline(
+        sources_geojson_dict=bad_sources,
+        sfc_path=sfc_dummy,
+        pfl_path=pfl_dummy,
+        dem_path=None,
+        output_dir=out_dir,
+        bin_dir=tmp_path / "bin",
+    )
+    assert res_fail["ok"] is False
+    assert user_csv.is_file(), "User CSV was deleted during failed validation!"
+    assert user_geojson.is_file(), "User GeoJSON was deleted during failed validation!"
+
+    # 2. Run pipeline where validation passes but binary is missing
+    valid_sources = {
+        "POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0}]
+    }
+    res_valid = run_aermod_pipeline(
+        sources_geojson_dict=valid_sources,
+        sfc_path=sfc_dummy,
+        pfl_path=pfl_dummy,
+        dem_path=None,
+        output_dir=out_dir,
+        bin_dir=tmp_path / "bin",
+    )
+    assert res_valid["ok"] is False
+    assert user_csv.is_file(), "User CSV was deleted during pipeline execution!"
+    assert user_geojson.is_file(), "User GeoJSON was deleted during pipeline execution!"
+
+
+def test_iso_date_parsing_january_not_february():
+    """Verify ISO format 2025-01-02 parses as Jan 2, 2025 (not Feb 1) even with dayfirst=True."""
+    df = pd.DataFrame({
+        "datetime": ["2025-01-02 01:00", "2025-01-02 02:00"],
+        "wd": [180.0, 190.0],
+        "ws": [3.0, 3.5],
+        "temp_c": [22.0, 21.5],
+        "rh": [60.0, 65.0],
+        "cloud": [5.0, 5.0],
+    })
+    clean_df, report = validate_and_clean_met_dataframe(
+        df,
+        matched_cols={"datetime": "datetime", "wd": "wd", "ws": "ws", "temp_c": "temp_c", "rh": "rh", "cloud": "cloud"},
+        dayfirst=True,  # Default dayfirst=True must be overridden for ISO 4-digit year format
+    )
+    assert report.is_valid
+    d0 = clean_df["_clean_dt"][0]
+    assert d0.year == 2025
+    assert d0.month == 1, f"Expected January (month 1), got month {d0.month}"
+    assert d0.day == 2, f"Expected Day 2, got day {d0.day}"
+
+
+def test_blank_and_negative_emission_rates_fail_pre_run(tmp_path: Path):
+    """Verify blank emission rates and negative rates fail pre-run validation."""
+    sfc_dummy = tmp_path / "test.sfc"
+    pfl_dummy = tmp_path / "test.pfl"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+
+    # 1. Stack with only PM10 filled in; when modeling SO2, it must fail because SO2 rate is blank!
+    src_pm10_only = {
+        "POINT": [{
+            "source_id": "STACK_PM_ONLY",
+            "x": 100.0,
+            "y": 200.0,
+            "emis_pm10": 2.5,
+        }]
+    }
+    is_valid_so2, errs_so2, _ = validate_aermod_pre_run(
+        sources_data=src_pm10_only,
+        sfc_path=sfc_dummy,
+        pfl_path=pfl_dummy,
+        pollutant="SO2",
+    )
+    assert is_valid_so2 is False
+    assert any("missing/blank" in e.lower() and "so2" in e.lower() for e in errs_so2)
+
+    # 2. Source with negative pollutant rate (-5.0 g/s)
+    src_negative = {
+        "POINT": [{
+            "source_id": "STACK_NEG",
+            "x": 100.0,
+            "y": 200.0,
+            "emis_rate": 10.0,
+            "emis_so2": -5.0,  # Negative SO2 rate must NOT fall back to emis_rate
+        }]
+    }
+    is_valid_neg, errs_neg, _ = validate_aermod_pre_run(
+        sources_data=src_negative,
+        sfc_path=sfc_dummy,
+        pfl_path=pfl_dummy,
+        pollutant="SO2",
+    )
+    assert is_valid_neg is False
+    assert any("negative" in e.lower() and "-5" in e for e in errs_neg)
+
+
+def test_geographic_crs_blocked_epsg4269_and_crs84(tmp_path: Path):
+    """Verify all angular degree CRSs (EPSG:4269, CRS84, EPSG:4326) are blocked by pre-run check."""
+    sfc_dummy = tmp_path / "test.sfc"
+    pfl_dummy = tmp_path / "test.pfl"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+
+    for bad_crs in ["EPSG:4269", "CRS84", "OGC:CRS84", "EPSG:4326"]:
+        srcs = {
+            "crs": bad_crs,
+            "POINT": [{"source_id": "P1", "x": 78.5, "y": 21.2, "emis_rate": 1.0}],
+        }
+        is_valid, errors, _ = validate_aermod_pre_run(
+            sources_data=srcs,
+            sfc_path=sfc_dummy,
+            pfl_path=pfl_dummy,
+            pollutant="PM10",
+        )
+        assert is_valid is False
+        assert any("geographic" in e.lower() or "degree" in e.lower() for e in errors), f"Failed for CRS: {bad_crs}"
+
+
+def test_source_named_e101_not_flagged_as_fatal_error(tmp_path: Path):
+    """Verify that a source ID like E101 mentioned in logs is NOT flagged as a fatal error."""
+    err_file = tmp_path / "aermod.err"
+    err_file.write_text(
+        "   *** AERMOD - VERSION 23132 ***\n"
+        "   Source E101 initialized successfully.\n"
+        "   Processed 24 hours of met data for source E101.\n"
+    )
+    out_file = tmp_path / "aermod.out"
+    out_file.write_text(
+        "   *** SUMMARY OF EMISSION SOURCES ***\n"
+        "   Source ID: E101, Type: POINT, Stack Height: 30.00 m\n"
+        "   Source ID: E102, Type: POINT, Stack Height: 45.00 m\n"
+    )
+    has_fatal, fatal_msgs, warning_msgs = extract_readable_aermod_errors(tmp_path)
+    assert has_fatal is False
+    assert len(fatal_msgs) == 0
+
+
+def test_excel_import_warns_on_blank_source_id(tmp_path: Path):
+    """Verify that rows with missing source_id are skipped with explicit warnings."""
+    df_pts = pd.DataFrame([
+        {"source_id": "P1", "x": 100.0, "y": 200.0, "emis_rate": 2.0, "release_h": 20.0},
+        {"source_id": "", "x": 150.0, "y": 250.0, "emis_rate": 3.0, "release_h": 25.0},  # Blank source_id
+        {"source_id": "P3", "x": 200.0, "y": 300.0, "emis_rate": 4.0, "release_h": 30.0},
+    ])
+    xlsx_path = tmp_path / "test_sources.xlsx"
+    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+        df_pts.to_excel(writer, sheet_name="POINT", index=False)
+
+    warnings = []
+    imported = import_sources_from_excel(xlsx_path, warnings=warnings)
+    assert len(imported["POINT"]) == 2
+    assert imported["POINT"][0]["source_id"] == "P1"
+    assert imported["POINT"][1]["source_id"] == "P3"
+    assert len(warnings) >= 1
+    assert any("blank 'source_id'" in w for w in warnings)
+
+
+def test_sfc_start_year_detection_from_full_path(tmp_path: Path):
+    """Verify _detect_sfc_start_year accurately extracts start year from full file path."""
+    from aermod_qgis.core.aermod_runner import _detect_sfc_start_year
+    sfc_path = tmp_path / "custom_dir" / "my_site_2025.sfc"
+    sfc_path.parent.mkdir(parents=True, exist_ok=True)
+    sfc_content = (
+        "   99999   99999  2025\n"
+        " 25  1  1   1  -15.0   0.200  -9.000 -999.0 -999.0   10.0   0.00   0.00   293.2   10.0\n"
+    )
+    sfc_path.write_text(sfc_content)
+    detected = _detect_sfc_start_year(str(sfc_path))
+    assert detected == 2025

@@ -60,6 +60,8 @@ COLUMN_ALIASES: Dict[str, List[str]] = {
     "cloud": [
         "cloud", "cloud_cover", "ccvr", "clouds", "cloudcover", "sky_cover", "cvr",
         "cloud cover (tenths)", "cloud (tenths)", "cloud_cover_tenths",
+        "cloud (oktas)", "cloud_oktas", "oktas", "cloud cover (oktas)",
+        "cloud (octas)", "cloud_octas", "octas", "cloud cover (octas)",
         "cloud cover (%)", "cloud (%)", "total cloud cover"
     ],
 }
@@ -249,10 +251,17 @@ def validate_and_clean_met_dataframe(
             continue
 
         try:
+            raw_str = str(raw_val).strip()
+            # If text starts with 4-digit year (e.g. 2025-01-02 or 2025/01/02),
+            # force dayfirst=False so Jan 2 is not read as Feb 1
+            effective_dayfirst = dayfirst
+            if re.match(r"^\d{4}[-/]", raw_str):
+                effective_dayfirst = False
+
             if date_format:
                 parsed = pd.to_datetime(raw_val, format=date_format)
             else:
-                parsed = pd.to_datetime(raw_val, dayfirst=dayfirst)
+                parsed = pd.to_datetime(raw_val, dayfirst=effective_dayfirst)
             parsed_dates.append(parsed.to_pydatetime() if hasattr(parsed, "to_pydatetime") else parsed)
         except Exception:
             findings.append(
@@ -643,6 +652,7 @@ def validate_met_excel(
     xlsx_path: Union[str, Path],
     dayfirst: bool = True,
     date_format: Optional[str] = None,
+    cloud_unit: str = "auto",
 ) -> MetQAQCReport:
     """Run standalone QA/QC audit on a meteorological Excel file without generating files.
 
@@ -650,6 +660,7 @@ def validate_met_excel(
         xlsx_path: Path to the input .xlsx file.
         dayfirst: Whether to interpret the first value in ambiguous dates as the day.
         date_format: Optional explicit strftime format string (e.g. "%d/%m/%Y %H:%M").
+        cloud_unit: Unit system for cloud cover: 'auto', 'tenths', 'oktas', or 'percent'.
 
     Returns:
         MetQAQCReport with all findings, fatal errors, and warnings.
@@ -724,6 +735,7 @@ def excel_to_sfc_pfl(
     site_name: str = "SITE",
     dayfirst: bool = True,
     date_format: Optional[str] = None,
+    cloud_unit: str = "auto",
 ) -> Tuple[Path, Path]:
     """Convert an Excel meteorological file to AERMOD .sfc and .pfl files with QA/QC validation.
 
@@ -743,6 +755,7 @@ def excel_to_sfc_pfl(
         site_name: Station/site name identifier (up to 8 alphanumeric chars).
         dayfirst: Whether to interpret the first value in ambiguous dates as the day.
         date_format: Optional explicit strftime format string (e.g. "%d/%m/%Y %H:%M").
+        cloud_unit: Unit system for cloud cover: 'auto', 'tenths', 'oktas', or 'percent'.
 
     Returns:
         MetConversionTuple of (sfc_path, pfl_path) which unpacks as a 2-tuple,
@@ -844,15 +857,17 @@ def excel_to_sfc_pfl(
     wd = np.where(wd == 0.0, 360.0, wd)
 
     # 5. Cloud cover: convert to tenths (0-10)
-    # If input is in oktas (0-8), scale so 8 oktas = 10 tenths
     cloud_raw = clean_df["_clean_cloud"].to_numpy(dtype=float)
     max_cloud = float(np.nanmax(cloud_raw)) if len(cloud_raw) > 0 else 0.0
-    is_okta = ("okta" in matched_cols["cloud"].lower()) or (0.0 < max_cloud <= 8.0)
-    if is_okta:
+    c_unit = str(cloud_unit).strip().lower() if cloud_unit else "auto"
+    header_lower = matched_cols["cloud"].lower()
+
+    if c_unit == "oktas" or (c_unit == "auto" and any(k in header_lower for k in ("okta", "octa"))):
         ccvr = np.clip(np.round(cloud_raw * (10.0 / 8.0)), 0, 10).astype(int)
-    elif max_cloud > 10.0:
+    elif c_unit in ("percent", "%") or (c_unit == "auto" and ("%" in header_lower or "percent" in header_lower or max_cloud > 10.0)):
         ccvr = np.clip(np.round(cloud_raw / 10.0), 0, 10).astype(int)
     else:
+        # Default tenths (0-10) without falsely scaling when max_cloud <= 8
         ccvr = np.clip(np.round(cloud_raw), 0, 10).astype(int)
 
     # 6. Relative humidity

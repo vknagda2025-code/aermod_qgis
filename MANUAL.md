@@ -230,7 +230,7 @@ The spreadsheet (`.xlsx` or `.xls`) must contain an hourly time series with the 
 Clicking **Check / Audit Met Data** runs an automated audit before file generation:
 - **Temperature Validation**: Flags values outside $[-60^\circ\text{C}, +60^\circ\text{C}]$. Automatically catches Kelvin temperatures (e.g. $300\text{ K}$) accidentally entered in Celsius columns and points to the exact Excel row.
 - **Negative Wind Speeds**: Flags physical impossibilities ($ws < 0$) with exact row pointers.
-- **Calm Wind Recovery**: Converts calm text strings (e.g. `'CALM'`, `'0'`) and clips speeds $< 0.5\text{ m/s}$ to AERMOD's minimum threshold ($0.5\text{ m/s}$).
+- **Calm Wind Processing**: Preserves true calm wind records (0.0 m/s) so that AERMOD's regulatory calm-hour routine applies native calm-hour treatment without artificial wind direction bias.
 - **Sentinel Replacement**: Auto-interpolates isolated `-999` or `NaN` values with clear warning logs.
 - **Hour Convention**: Automatically shifts standard `00:00 - 23:00` timestamps into AERMOD's required `01:00 - 24:00` convention.
 
@@ -361,7 +361,7 @@ pytest tests/test_core.py -v
 3. `test_excel_to_sfc_pfl_24hr_synthetic`: 24-hour met conversion without NaNs.
 4. `test_excel_to_sfc_pfl_missing_columns`: Proper exception raising on missing met columns.
 5. `test_excel_to_sfc_pfl_absurd_data_points_to_exact_rows`: QA/QC audit pointing to exact Excel row numbers.
-6. `test_excel_to_sfc_pfl_recovers_sentinels_and_calms`: Sentinel interpolation and calm clipping.
+6. `test_excel_to_sfc_pfl_recovers_sentinels_and_calms`: Sentinel interpolation and calm preservation.
 7. `test_source_excel_export_and_import_roundtrip`: Full round-trip Excel template export/import.
 8. `test_validate_aermod_pre_run_catches_invalid_inputs`: Catches negative rates, zero heights/diameters.
 9. `test_aermod_runner_generate_inp`: Validates 5-pathway input deck with `SRCGROUP` and `PLOTFILE` lines.
@@ -383,8 +383,8 @@ pytest tests/test_core.py -v
 ### Q: My weather Excel produces an error: "Temperature value 305.0 exceeds physical limit".
 **A:** Your spreadsheet contains temperatures in **Kelvin** (e.g. $305\text{ K} \approx 32^\circ\text{C}$). AERMOD EIA Helper expects temperatures in **Degrees Celsius** ($^\circ\text{C}$). Correct the column or convert $K - 273.15 \rightarrow ^\circ\text{C}$. The audit tool indicates the exact Excel row number.
 
-### Q: Why are calm wind speeds reported as 0.5 m/s?
-**A:** Gaussian plume dispersion equations divide by wind speed ($U$). A wind speed of $0\text{ m/s}$ creates a divide-by-zero singularity. EPA regulatory practice clips calm winds to a minimum threshold of $0.5\text{ m/s}$.
+### Q: How does AERMOD EIA Helper handle calm wind hours?
+**A:** True calms ($ws = 0.0\text{ m/s}$) are preserved in the surface (`.sfc`) file rather than artificially clipped to 0.5 m/s, allowing AERMOD's built-in regulatory calm-hour routine to process them properly without imposing arbitrary wind directions.
 
 ### Q: How do I share my model with colleagues who don't have QGIS?
 **A:** The output folder contains standard `results.csv` files (which open directly in Microsoft Excel) and `contours.geojson` (which can be viewed in Google Earth Pro, Web GIS, or ArcGIS).

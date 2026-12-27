@@ -175,7 +175,18 @@ def export_sources_to_excel(
     return out_file
 
 
-def import_sources_from_excel(xlsx_path: Union[str, Path]) -> Dict[str, Any]:
+class ImportedSources(dict):
+    """Dictionary of imported sources by type with recorded warning messages."""
+
+    def __init__(self, *args, warnings: Optional[List[str]] = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.warnings: List[str] = warnings or []
+
+
+def import_sources_from_excel(
+    xlsx_path: Union[str, Path],
+    warnings: Optional[List[str]] = None,
+) -> ImportedSources:
     """Import emission sources from a multi-sheet Excel file.
 
     Reads POINT, LINE, AREAPOLY, and OPENPIT sheets, validates attributes,
@@ -183,9 +194,10 @@ def import_sources_from_excel(xlsx_path: Union[str, Path]) -> Dict[str, Any]:
 
     Args:
         xlsx_path: Path to the .xlsx source template.
+        warnings: Optional list to append warning strings to.
 
     Returns:
-        Standardized sources dictionary:
+        ImportedSources dictionary with attached .warnings attribute:
         {
             "crs": str,
             "POINT": [...],
@@ -198,11 +210,13 @@ def import_sources_from_excel(xlsx_path: Union[str, Path]) -> Dict[str, Any]:
     if not xlsx_file.is_file():
         raise FileNotFoundError(f"Source Excel file not found: {xlsx_file}")
 
+    warn_list = warnings if warnings is not None else []
+
     excel = pd.ExcelFile(xlsx_file, engine="openpyxl")
     sheet_names = [s.strip().upper() for s in excel.sheet_names]
 
     # Extract CRS if present in PROJECT_INFO
-    crs_val = "EPSG:32633"
+    crs_val = "EPSG:32644"
     for sname in excel.sheet_names:
         if sname.strip().upper() == "PROJECT_INFO":
             try:
@@ -247,8 +261,16 @@ def import_sources_from_excel(xlsx_path: Union[str, Path]) -> Dict[str, Any]:
             # Clean nan values
             cleaned_row = {k: v for k, v in row_dict.items() if pd.notna(v)}
             raw_sid = str(cleaned_row.get("source_id", "")).strip().upper()
-            if not raw_sid or raw_sid.startswith("SAMPLE_"):
+            if not raw_sid:
+                # If row contains data but source_id is blank, warn the user
+                if any(k != "source_id" for k in cleaned_row.keys()):
+                    warn_list.append(
+                        f"Sheet '{matching_sheet}' Row {idx+2}: Skipped feature with missing or blank 'source_id'."
+                    )
                 continue
+            if raw_sid.startswith("SAMPLE_"):
+                continue
+
             attrs = validate_attributes(target_stype, cleaned_row, prefix_id=f"{target_stype}_{idx+1}")
 
             if target_stype == "POINT":
@@ -279,4 +301,4 @@ def import_sources_from_excel(xlsx_path: Union[str, Path]) -> Dict[str, Any]:
                 attrs["y_dimension"] = float(cleaned_row.get("y_dimension", cleaned_row.get("y_dim", 100.0)))
                 result["OPENPIT"].append(attrs)
 
-    return result
+    return ImportedSources(result, warnings=warn_list)

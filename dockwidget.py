@@ -141,6 +141,11 @@ class AermodDockWidget(QDockWidget):
         self.spin_lon.setValue(-118.2500)
         form_layout.addRow("Longitude (°E):", self.spin_lon)
 
+        self.combo_cloud_unit = QComboBox()
+        self.combo_cloud_unit.addItems(["Auto-detect", "Tenths (0-10)", "Oktas (0-8)", "Percent (0-100%)"])
+        self.combo_cloud_unit.setToolTip("Select the unit system for cloud cover. Auto-detect parses column header names.")
+        form_layout.addRow("Cloud Cover Units:", self.combo_cloud_unit)
+
         self.fw_met_out = QgsFileWidget()
         self.fw_met_out.setStorageMode(QgsFileWidget.GetDirectory)
         default_met_out = str(Path.home() / "aermod_projects" / "met")
@@ -169,6 +174,11 @@ class AermodDockWidget(QDockWidget):
         self.txt_met_log.setPlaceholderText("Meteorological QA/QC audit logs and error pointers will appear here...")
         layout.addWidget(self.txt_met_log)
 
+    def _get_selected_cloud_unit(self) -> str:
+        idx = self.combo_cloud_unit.currentIndex()
+        mapping = {0: "auto", 1: "tenths", 2: "oktas", 3: "percent"}
+        return mapping.get(idx, "auto")
+
     def _on_validate_met_clicked(self):
         """Run standalone QA/QC audit on meteorological Excel file and display findings."""
         from .core.met_converter import validate_met_excel
@@ -177,10 +187,11 @@ class AermodDockWidget(QDockWidget):
             QMessageBox.warning(self, "Invalid Input", "Please select a valid meteorological Excel file (.xlsx).")
             return
 
+        c_unit = self._get_selected_cloud_unit()
         self.txt_met_log.clear()
-        self.txt_met_log.append(f"Running Meteorological QA/QC Audit: {Path(xlsx_path).name}...\n")
+        self.txt_met_log.append(f"Running Meteorological QA/QC Audit: {Path(xlsx_path).name} (Cloud Units: {c_unit})...\n")
         try:
-            report = validate_met_excel(xlsx_path)
+            report = validate_met_excel(xlsx_path, cloud_unit=c_unit)
             self.txt_met_log.append(report.summary_text())
 
             if not report.is_valid:
@@ -213,6 +224,7 @@ class AermodDockWidget(QDockWidget):
         out_folder = self.fw_met_out.filePath().strip()
         lat = self.spin_lat.value()
         lon = self.spin_lon.value()
+        c_unit = self._get_selected_cloud_unit()
 
         if not xlsx_path or not os.path.isfile(xlsx_path):
             QMessageBox.warning(self, "Invalid Input", "Please select a valid meteorological Excel file (.xlsx).")
@@ -223,13 +235,14 @@ class AermodDockWidget(QDockWidget):
 
         self.txt_met_log.clear()
         try:
-            self.txt_met_log.append(f"Starting met conversion: {Path(xlsx_path).name}...")
+            self.txt_met_log.append(f"Starting met conversion: {Path(xlsx_path).name} (Cloud Units: {c_unit})...")
             result = excel_to_sfc_pfl(
                 xlsx_path=xlsx_path,
                 out_dir=out_folder,
                 lat=lat,
                 lon=lon,
                 site_name="SITE",
+                cloud_unit=c_unit,
             )
             sfc_file = result[0]
             pfl_file = result[1]
@@ -364,14 +377,33 @@ class AermodDockWidget(QDockWidget):
             return
         try:
             sources_dict = import_sources_from_excel(file_path)
-            counts = import_sources_to_qgis_layers(sources_dict, iface=self.iface, clear_existing=False)
+
+            reply = QMessageBox.question(
+                self,
+                "Replace Existing Features?",
+                "Do you want to overwrite / replace existing source features in the QGIS layers?\n\n"
+                "• Click 'Yes' to overwrite existing sources (recommended for bulk editing).\n"
+                "• Click 'No' to append newly imported features alongside existing ones.",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.Yes,
+            )
+            if reply == QMessageBox.Cancel:
+                return
+
+            clear_existing = (reply == QMessageBox.Yes)
+            counts = import_sources_to_qgis_layers(sources_dict, iface=self.iface, clear_existing=clear_existing)
             total_loaded = sum(counts.values())
             summary = ", ".join(f"{k}: {v}" for k, v in counts.items()) or "0 features"
             self.lbl_src_status.setText(f"Imported {total_loaded} source features from Excel ({summary}).")
+
+            warn_msg = ""
+            if getattr(sources_dict, "warnings", []):
+                warn_msg = "\n\nWarnings:\n" + "\n".join(f"• {w}" for w in sources_dict.warnings[:5])
+
             QMessageBox.information(
                 self,
                 "Import Complete",
-                f"Successfully imported {total_loaded} source feature(s) from Excel:\n{summary}",
+                f"Successfully imported {total_loaded} source feature(s) from Excel:\n{summary}{warn_msg}",
             )
         except Exception as exc:
             QMessageBox.critical(self, "Import Error", f"Failed to import sources from Excel: {exc}")
@@ -594,6 +626,8 @@ class AermodDockWidget(QDockWidget):
                 # Multi-pollutant batch result
                 for pol, p_res in result["runs"].items():
                     self.txt_run_log.append(f"\n--- Pollutant: {pol} ---")
+                    for warn in p_res.get("warnings", []):
+                        self.txt_run_log.append(f"  [WARNING] {warn}")
                     if p_res.get("ok"):
                         self.txt_run_log.append(f"  Status: SUCCESS")
                         # Load contours for each source group
