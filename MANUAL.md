@@ -355,8 +355,8 @@ cd aermod_qgis
 pytest tests/test_core.py -v
 ```
 
-### Included Test Suite (38 Scenarios)
-The headless unit test suite (`tests/test_core.py`) covers 38 comprehensive scenarios:
+### Included Test Suite (45 Scenarios)
+The headless unit test suite (`tests/test_core.py`) covers 45 comprehensive scenarios:
 1. `test_schema_definitions`: Validates schema fields and `src_group` tags.
 2. `test_schema_attribute_validation`: Tests data coercion and default values.
 3. `test_excel_to_sfc_pfl_24hr_synthetic`: 24-hour met conversion without NaNs.
@@ -388,13 +388,20 @@ The headless unit test suite (`tests/test_core.py`) covers 38 comprehensive scen
 29. `test_excel_import_warns_on_blank_source_id`: Enforces non-blank source IDs and strict mode handling.
 30. `test_sfc_start_year_detection_from_full_path`: Year detection from full file paths.
 31. `test_roundtrip_all_geometries_and_attributes`: Multi-vertex bent road and polygon pit Excel round-trip fidelity.
-32. `test_real_aermod_output_parser_success_and_failure`: Detection of real AERMOD completion, met error `MX E450`, and aborted runs.
-33. `test_epa_benchmark_test_case_verification`: EPA benchmark plotfile parsing to CSV and GeoJSON contours.
+32. `test_synthetic_aermod_output_parser_branches`: Parsing of synthetic completion banners, met error `MX E450`, and aborted run indicators in `aermod.out`.
+33. `test_plotfile_format_and_contour_generation`: Plotfile format parsing to CSV and GeoJSON contours using synthetic sample output.
 34. `test_unreadable_values_raise_error`: Blocks unit strings (`'35 m'`, `'150 C'`, `'18 m/s'`) with clear error messages.
 35. `test_feet_crs_blocked_epsg2263`: Rejects non-metric coordinate systems in feet (e.g. `EPSG:2263`).
 36. `test_iso_and_dot_date_formats`: Handles `YYYY.MM.DD` and `YYYYMMDD` date formats without month/day swap.
 37. `test_exact_file_cleanup_preserves_user_files`: Exact target file cleanup protecting `results_baseline_aaq.csv` and `contours_dem_5m.geojson`.
 38. `test_pre_run_check_validates_all_pollutants`: Validates all selected pollutants across the entire source inventory.
+39. `test_hour_24_date_shift_end_of_hour`: In "End of Hour" mode, shifts midnight 00:00 to previous day Hour 24 for sequential 1..24 hourly records.
+40. `test_qgis_null_handled_as_blank`: Treats QGIS NULL strings (`'NULL'`, `'<NULL>'`) and empty variants as blank, applying schema defaults.
+41. `test_missing_sheets_skipped_in_excel_import`: Tracks present sheets so importing workbooks with omitted source types never clears existing layers.
+42. `test_bad_coordinates_stop_with_sheet_and_row`: Strict validation reporting exact sheet and row for missing or invalid coordinates.
+43. `test_bent_roads_modeled_as_multi_segment_lines`: Divides polyline bent roads into multi-segment LineSource elements with length-proportional emissions and segment IDs in `SRCGROUP`.
+44. `test_missing_aermod_out_flagged_as_fatal`: Flags missing `aermod.out` as fatal execution error.
+45. `test_group_names_no_collision`: Truncates source groups to $\le 8$ characters with suffix preservation to prevent group name collisions.
 
 ---
 

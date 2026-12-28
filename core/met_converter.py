@@ -830,25 +830,34 @@ def excel_to_sfc_pfl(
 
     # 1. Parse Datetime & Hour (AERMOD 1-24 convention)
     dt_series = pd.Series(clean_df["_clean_dt"])
-    years = dt_series.dt.year.to_numpy()
-    months = dt_series.dt.month.to_numpy()
-    days = dt_series.dt.day.to_numpy()
-    if hasattr(dt_series.dt, "day_of_year"):
-        jdays = dt_series.dt.day_of_year.to_numpy()
-    else:
-        jdays = dt_series.dt.dayofyear.to_numpy()
     raw_hours = dt_series.dt.hour.to_numpy()
 
     # Check if a dedicated 'hour' column with 1-24 already exists
     hour_col = _resolve_column(df.columns.tolist(), "hour")
     if hour_col and df[hour_col].min() >= 1 and df[hour_col].max() <= 24:
         hours = df[hour_col].astype(int).to_numpy()
+        dt_adjusted = dt_series
     elif str(hour_convention).strip().lower() in ("start_of_hour", "start", "0_indexed"):
-        # 00:00 = Hour 1, 23:00 = Hour 24
+        # 00:00 = Hour 1, 23:00 = Hour 24 (no day shift needed)
         hours = raw_hours + 1
+        dt_adjusted = dt_series
     else:
-        # Default: "end_of_hour" (01:00 = Hour 1, ..., 23:00 = Hour 23, 00:00 = Hour 24)
+        # Default: "end_of_hour" (01:00 = Hour 1, ..., 23:00 = Hour 23, 00:00 = Hour 24 of previous day)
         hours = np.where(raw_hours == 0, 24, raw_hours)
+        dt_adjusted = dt_series.copy()
+        mask_midnight = (raw_hours == 0)
+        if mask_midnight.any():
+            # In meteorological convention, midnight 00:00 is Hour 24 of the PRECEDING day.
+            # Subtract 1 day so that dates and Julian days run monotonically 1..24 for each day.
+            dt_adjusted.loc[mask_midnight] = dt_series.loc[mask_midnight] - pd.Timedelta(days=1)
+
+    years = dt_adjusted.dt.year.to_numpy()
+    months = dt_adjusted.dt.month.to_numpy()
+    days = dt_adjusted.dt.day.to_numpy()
+    if hasattr(dt_adjusted.dt, "day_of_year"):
+        jdays = dt_adjusted.dt.day_of_year.to_numpy()
+    else:
+        jdays = dt_adjusted.dt.dayofyear.to_numpy()
 
     # 2. Temperature in Celsius and Kelvin
     t_c = clean_df["_clean_temp"].to_numpy(dtype=float)

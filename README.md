@@ -34,7 +34,7 @@ aermod_qgis/
 ├── bin/
 │   └── README.md               # Instructions to place official EPA aermod.exe and aermap.exe here
 ├── tests/
-│   └── test_core.py            # Pytest unit tests for all core modules (38 tests)
+│   └── test_core.py            # Pytest unit tests for all core modules (45 tests)
 ├── MANUAL.md                   # Complete Installation & User Manual
 ├── requirements.txt            # pyaermod, pandas, openpyxl, numpy, matplotlib, pyproj, pytest
 └── README.md                   # Windows 11 installation and user guide
@@ -187,7 +187,7 @@ To run the automated headless test suite:
 pytest tests/test_core.py -v
 ```
 
-All 23 core test scenarios execute headlessly without QGIS or PyQt:
+All 45 core test scenarios execute headlessly without QGIS or PyQt:
 1. `test_schema_definitions`: Schema verification with `src_group` and multi-pollutant fields
 2. `test_schema_attribute_validation`: Attribute coercion, sanitization, and defaults
 3. `test_excel_to_sfc_pfl_24hr_synthetic`: 24-hr met conversion, 1-24 hour convention, calm handling
@@ -211,3 +211,25 @@ All 23 core test scenarios execute headlessly without QGIS or PyQt:
 21. `test_error_parser_does_not_flag_w481_as_fatal`: Regex error parser classifies `ME W481` as WARNING, not FATAL
 22. `test_cloud_cover_oktas_to_tenths`: Okta-to-tenth scaling ($8\text{ oktas} = 10\text{ tenths}$)
 23. `test_dayfirst_date_parsing`: International DD/MM/YYYY date parsing
+24. `test_pipeline_does_not_delete_user_files`: Verifies user files are never wiped during pipeline setup
+25. `test_iso_date_parsing_january_not_february`: Ensures ISO dates `YYYY-MM-DD` never have day/month swapped
+26. `test_blank_and_negative_emission_rates_fail_pre_run`: Strict validation of blank and negative rates
+27. `test_geographic_crs_blocked_epsg4269_and_crs84`: Blocks non-projected geographic coordinate systems
+28. `test_source_named_e101_not_flagged_as_fatal_error`: Regex precision guarding against false error codes
+29. `test_excel_import_warns_on_blank_source_id`: Enforces non-blank source IDs and strict mode handling
+30. `test_sfc_start_year_detection_from_full_path`: Year detection from full file paths
+31. `test_roundtrip_all_geometries_and_attributes`: Multi-vertex bent road and polygon pit Excel round-trip fidelity
+32. `test_synthetic_aermod_output_parser_branches`: Parsing synthetic completion banners, met error `MX E450`, and aborted run indicators
+33. `test_plotfile_format_and_contour_generation`: Plotfile format parsing to CSV and GeoJSON contours using synthetic sample output
+34. `test_unreadable_values_raise_error`: Blocks unit strings (`'35 m'`, `'150 C'`, `'18 m/s'`) with clear error messages
+35. `test_feet_crs_blocked_epsg2263`: Rejects non-metric coordinate systems in feet (e.g. `EPSG:2263`)
+36. `test_iso_and_dot_date_formats`: Handles `YYYY.MM.DD` and `YYYYMMDD` date formats without month/day swap
+37. `test_exact_file_cleanup_preserves_user_files`: Exact target file cleanup protecting user CSV and GeoJSON files
+38. `test_pre_run_check_validates_all_pollutants`: Validates all selected pollutants across the entire source inventory
+39. `test_hour_24_date_shift_end_of_hour`: In "End of Hour" mode, shifts midnight 00:00 to previous day Hour 24
+40. `test_qgis_null_handled_as_blank`: Treats QGIS NULL strings (`'NULL'`, `'<NULL>'`) as blank, applying schema defaults
+41. `test_missing_sheets_skipped_in_excel_import`: Tracks present sheets so importing workbooks with omitted types never clears existing layers
+42. `test_bad_coordinates_stop_with_sheet_and_row`: Strict validation reporting exact sheet and row for missing coordinates
+43. `test_bent_roads_modeled_as_multi_segment_lines`: Divides polyline bent roads into multi-segment LineSource elements with length-proportional emissions
+44. `test_missing_aermod_out_flagged_as_fatal`: Flags missing `aermod.out` as fatal execution error
+45. `test_group_names_no_collision`: Truncates source groups to $\le 8$ characters with suffix preservation to prevent collisions

@@ -132,6 +132,42 @@ def get_effective_emission_rate(attrs: Dict[str, Any], pollutant: str = "PM10") 
     Returns:
         Emission rate in g/s (float), or None if unspecified/blank.
     """
+def is_blank_or_null(val: Any) -> bool:
+    """Check if a value represents a blank, None, NaN, QGIS NULL, or unset QVariant.
+
+    Handles pure Python types, pandas NaN, string 'NULL'/'<NULL>', and QGIS/PyQt
+    QVariant / QgsUnsetValue objects without importing PyQt or qgis.core.
+    """
+    if val is None:
+        return True
+    if isinstance(val, float) and math.isnan(val):
+        return True
+    if isinstance(val, str):
+        s = val.strip()
+        return not s or s.upper() in ("NULL", "<NULL>", "NONE", "NAN", "N/A", "#N/A", "UNDEFINED")
+    # Support QGIS / PyQt objects (checked by type name to keep core decouple from PyQt/QGIS)
+    tname = type(val).__name__
+    if tname in ("QVariant", "QgsUnsetValue", "Null"):
+        if hasattr(val, "isNull") and val.isNull():
+            return True
+        if str(val).strip().upper() in ("NULL", "<NULL>", "NONE", ""):
+            return True
+    s_val = str(val).strip().upper()
+    if s_val in ("NULL", "<NULL>", "NONE", "NAN"):
+        return True
+    return False
+
+
+def get_effective_emission_rate(attrs: Dict[str, Any], pollutant: str) -> Optional[float]:
+    """Retrieve pollutant-specific emission rate from source attributes, falling back to general emis_rate.
+
+    Args:
+        attrs: Dictionary of source attributes.
+        pollutant: Name of the pollutant (e.g. 'PM10', 'PM2.5', 'SO2', 'NOx').
+
+    Returns:
+        Emission rate in g/s (float), or None if unspecified/blank.
+    """
     pol_clean = str(pollutant).strip().upper().replace(".", "")
     pol_field = None
 
@@ -146,14 +182,14 @@ def get_effective_emission_rate(attrs: Dict[str, Any], pollutant: str = "PM10") 
 
     if pol_field is not None and pol_field in attrs:
         raw = attrs.get(pol_field)
-        if raw is not None and not (isinstance(raw, str) and not raw.strip()) and not (isinstance(raw, float) and math.isnan(raw)):
+        if not is_blank_or_null(raw):
             try:
                 return float(raw)
             except (ValueError, TypeError):
                 pass
 
     raw_gen = attrs.get("emis_rate")
-    if raw_gen is not None and not (isinstance(raw_gen, str) and not raw_gen.strip()) and not (isinstance(raw_gen, float) and math.isnan(raw_gen)):
+    if not is_blank_or_null(raw_gen):
         try:
             return float(raw_gen)
         except (ValueError, TypeError):
@@ -167,6 +203,7 @@ def validate_attributes(source_type: str, raw_attrs: Dict[str, Any], prefix_id: 
 
     Does NOT silently clamp physically invalid numbers (e.g. non-positive heights or diameters)
     so that downstream model validation can explicitly flag them to the user.
+    Treats QGIS NULL and blank values as empty/missing, applying default values.
 
     Args:
         source_type: One of 'POINT', 'LINE', 'AREAPOLY', 'OPENPIT'.
@@ -184,7 +221,7 @@ def validate_attributes(source_type: str, raw_attrs: Dict[str, Any], prefix_id: 
 
     for f in fields:
         raw_val = lookup.get(f.name.lower())
-        if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()) or (isinstance(raw_val, float) and math.isnan(raw_val)):
+        if is_blank_or_null(raw_val):
             val = f.default
             if f.name == "source_id" and prefix_id:
                 val = prefix_id

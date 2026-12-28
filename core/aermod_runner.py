@@ -168,16 +168,48 @@ def clean_pollutant_id(pollutant: str) -> str:
     return "OTHER"
 
 
+_GROUP_TAG_CACHE: Dict[str, str] = {}
+
+
+def sanitize_group_tag(tag: str) -> str:
+    """Sanitize group tag to 8 characters for EPA AERMOD, preventing collisions between similar names.
+
+    E.g. HAUL_ROAD_N -> HAUL_R_N, HAUL_ROAD_S -> HAUL_R_S (both 8 chars, distinct).
+    """
+    raw = re.sub(r"[^A-Z0-9_]", "", str(tag).strip().upper())
+    if not raw:
+        return "ALL"
+    if len(raw) <= 8:
+        return raw
+    if raw in _GROUP_TAG_CACHE:
+        return _GROUP_TAG_CACHE[raw]
+
+    # Candidate 1: prefix6 + '_' + suffix1 (e.g. HAUL_ROAD_N -> HAUL_R_N)
+    candidate = f"{raw[:6]}_{raw[-1]}"
+    used = set(_GROUP_TAG_CACHE.values())
+    if candidate not in used:
+        _GROUP_TAG_CACHE[raw] = candidate
+        return candidate
+
+    # Candidate 2: numbered suffix
+    for i in range(1, 100):
+        c = f"{raw[:5]}_{i:02d}"
+        if c not in used:
+            _GROUP_TAG_CACHE[raw] = c
+            return c
+    return raw[:8]
+
+
 def _extract_source_groups(group_raw: Any) -> List[str]:
     """Parse comma/semicolon-separated group tags, defaulting to ['ALL'].
-    Enforces EPA AERMOD 8-character limit for group tags.
+    Enforces EPA AERMOD 8-character limit for group tags while preventing collisions.
     """
     if not group_raw or pd.isna(group_raw):
         return ["ALL"]
     raw_tags = [g.strip().upper() for g in re.split(r"[,;]+", str(group_raw)) if g.strip()]
     tags: List[str] = []
     for t in raw_tags:
-        cleaned = re.sub(r"[^A-Z0-9_]", "", t)[:8]
+        cleaned = sanitize_group_tag(t)
         if cleaned and cleaned not in tags:
             tags.append(cleaned)
     if "ALL" not in tags:
@@ -260,12 +292,11 @@ def _normalize_sources(
 
             attrs = validate_attributes(stype, props, prefix_id=f"{stype}_{idx+1}")
             sid = attrs["source_id"]
-            _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
             total_rate = get_effective_emission_rate(attrs, pollutant)
-
             calc_rate = float(total_rate) if (total_rate is not None) else 0.0
 
             if stype == "POINT" and gtype == "Point" and len(coords) >= 2:
+                _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
                 x, y = float(coords[0]), float(coords[1])
                 all_x.append(x)
                 all_y.append(y)
@@ -284,37 +315,60 @@ def _normalize_sources(
                 pyaermod_sources.append(src_obj)
 
             elif stype == "LINE" and len(coords) >= 2:
-                pts = coords if gtype == "LineString" else coords[0]
-                x_start, y_start = float(pts[0][0]), float(pts[0][1])
-                x_end, y_end = float(pts[-1][0]), float(pts[-1][1])
-                all_x.extend([x_start, x_end])
-                all_y.extend([y_start, y_end])
+                pts = [(float(p[0]), float(p[1])) for p in (coords if gtype == "LineString" else coords[0])]
+                for px, py in pts:
+                    all_x.append(px)
+                    all_y.append(py)
 
-                # Calculate line length and area
-                dx = x_end - x_start
-                dy = y_end - y_start
-                length = math.hypot(dx, dy)
+                # Multi-segment line calculation: divide emissions proportionally by segment length
+                seg_lengths = [math.hypot(pts[i+1][0] - pts[i][0], pts[i+1][1] - pts[i][1]) for i in range(len(pts) - 1)]
+                total_length = max(1.0, sum(seg_lengths))
                 width = max(0.1, float(attrs.get("width_m", 10.0)))
-                line_area = max(1.0, length * width)
+                line_area = max(1.0, total_length * width)
                 # Convert total g/s to area-normalized rate g/(s·m²)
                 line_rate = calc_rate / line_area
 
-                src_obj = LineSource(
-                    source_id=sid,
-                    x_start=x_start,
-                    y_start=y_start,
-                    x_end=x_end,
-                    y_end=y_end,
-                    base_elevation=attrs["base_elev"],
-                    release_height=attrs["release_h"],
-                    initial_lateral_dimension=width,  # Road width (meters) for SRCPARAM field 3
-                    initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),  # Initial sigma-z (meters)
-                    emission_rate=line_rate,  # g/(s·m²)
-                )
-                src_obj._effective_rate = total_rate
-                pyaermod_sources.append(src_obj)
+                if len(pts) == 2:
+                    _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
+                    src_obj = LineSource(
+                        source_id=sid,
+                        x_start=pts[0][0],
+                        y_start=pts[0][1],
+                        x_end=pts[1][0],
+                        y_end=pts[1][1],
+                        base_elevation=attrs["base_elev"],
+                        release_height=attrs["release_h"],
+                        initial_lateral_dimension=width,  # Road width (meters) for SRCPARAM field 3
+                        initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),  # Initial sigma-z (meters)
+                        emission_rate=line_rate,  # g/(s·m²)
+                    )
+                    src_obj._effective_rate = total_rate
+                    pyaermod_sources.append(src_obj)
+                else:
+                    # Write one LINE source per segment with proportional emission rate
+                    for i in range(len(pts) - 1):
+                        seg_suffix = f"_{i+1}"
+                        seg_id = f"{sid[:(12 - len(seg_suffix))]}{seg_suffix}"
+                        _register_groups(seg_id, attrs.get("src_group", props.get("src_group", "ALL")))
+                        seg_len = seg_lengths[i]
+                        seg_eff_rate = total_rate * (seg_len / total_length) if total_rate is not None else None
+                        src_obj = LineSource(
+                            source_id=seg_id,
+                            x_start=pts[i][0],
+                            y_start=pts[i][1],
+                            x_end=pts[i+1][0],
+                            y_end=pts[i+1][1],
+                            base_elevation=attrs["base_elev"],
+                            release_height=attrs["release_h"],
+                            initial_lateral_dimension=width,
+                            initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
+                            emission_rate=line_rate,
+                        )
+                        src_obj._effective_rate = seg_eff_rate
+                        pyaermod_sources.append(src_obj)
 
             elif stype == "AREAPOLY" and gtype == "Polygon" and coords:
+                _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
                 ring = coords[0]
                 verts = [(float(pt[0]), float(pt[1])) for pt in ring]
                 if len(verts) > 3 and verts[0] == verts[-1]:
@@ -386,11 +440,11 @@ def _normalize_sources(
             for idx, item in enumerate(items):
                 attrs = validate_attributes(stype, item, prefix_id=f"{stype}_{idx+1}")
                 sid = attrs["source_id"]
-                _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
                 total_rate = get_effective_emission_rate(attrs, pollutant)
                 calc_rate = float(total_rate) if (total_rate is not None) else 0.0
 
                 if stype == "POINT":
+                    _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
                     x = float(item.get("x", item.get("easting", 0.0)))
                     y = float(item.get("y", item.get("northing", 0.0)))
                     all_x.append(x)
@@ -410,42 +464,69 @@ def _normalize_sources(
                     pyaermod_sources.append(src_obj)
 
                 elif stype == "LINE":
-                    if "coordinates" in item and len(item["coordinates"]) >= 2:
-                        xs = float(item["coordinates"][0][0])
-                        ys = float(item["coordinates"][0][1])
-                        xe = float(item["coordinates"][-1][0])
-                        ye = float(item["coordinates"][-1][1])
-                    else:
+                    pts = []
+                    if "vertices" in item and item["vertices"]:
+                        pts = [(float(p[0]), float(p[1])) for p in item["vertices"]]
+                    elif "coordinates" in item and item["coordinates"]:
+                        pts = [(float(p[0]), float(p[1])) for p in item["coordinates"]]
+                    if len(pts) < 2:
                         xs = float(item.get("x_start", item.get("x1", 0.0)))
                         ys = float(item.get("y_start", item.get("y1", 0.0)))
                         xe = float(item.get("x_end", item.get("x2", 100.0)))
                         ye = float(item.get("y_end", item.get("y2", 100.0)))
-                    all_x.extend([xs, xe])
-                    all_y.extend([ys, ye])
+                        pts = [(xs, ys), (xe, ye)]
 
-                    dx = xe - xs
-                    dy = ye - ys
-                    length = math.hypot(dx, dy)
+                    for px, py in pts:
+                        all_x.append(px)
+                        all_y.append(py)
+
+                    seg_lengths = [math.hypot(pts[i+1][0] - pts[i][0], pts[i+1][1] - pts[i][1]) for i in range(len(pts) - 1)]
+                    total_length = max(1.0, sum(seg_lengths))
                     width = max(0.1, float(attrs.get("width_m", 10.0)))
-                    line_area = max(1.0, length * width)
+                    line_area = max(1.0, total_length * width)
                     line_rate = calc_rate / line_area  # g/(s·m²)
 
-                    src_obj = LineSource(
-                        source_id=sid,
-                        x_start=xs,
-                        y_start=ys,
-                        x_end=xe,
-                        y_end=ye,
-                        base_elevation=attrs["base_elev"],
-                        release_height=attrs["release_h"],
-                        initial_lateral_dimension=width,  # Road width (meters)
-                        initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
-                        emission_rate=line_rate,  # g/(s·m²)
-                    )
-                    src_obj._effective_rate = total_rate
-                    pyaermod_sources.append(src_obj)
+                    if len(pts) == 2:
+                        _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
+                        src_obj = LineSource(
+                            source_id=sid,
+                            x_start=pts[0][0],
+                            y_start=pts[0][1],
+                            x_end=pts[1][0],
+                            y_end=pts[1][1],
+                            base_elevation=attrs["base_elev"],
+                            release_height=attrs["release_h"],
+                            initial_lateral_dimension=width,  # Road width (meters)
+                            initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
+                            emission_rate=line_rate,  # g/(s·m²)
+                        )
+                        src_obj._effective_rate = total_rate
+                        pyaermod_sources.append(src_obj)
+                    else:
+                        # Write one LINE source per segment with proportional emission rate
+                        for i in range(len(pts) - 1):
+                            seg_suffix = f"_{i+1}"
+                            seg_id = f"{sid[:(12 - len(seg_suffix))]}{seg_suffix}"
+                            _register_groups(seg_id, attrs.get("src_group", item.get("src_group", "ALL")))
+                            seg_len = seg_lengths[i]
+                            seg_eff = total_rate * (seg_len / total_length) if total_rate is not None else None
+                            src_obj = LineSource(
+                                source_id=seg_id,
+                                x_start=pts[i][0],
+                                y_start=pts[i][1],
+                                x_end=pts[i+1][0],
+                                y_end=pts[i+1][1],
+                                base_elevation=attrs["base_elev"],
+                                release_height=attrs["release_h"],
+                                initial_lateral_dimension=width,
+                                initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
+                                emission_rate=line_rate,
+                            )
+                            src_obj._effective_rate = seg_eff
+                            pyaermod_sources.append(src_obj)
 
                 elif stype == "AREAPOLY":
+                    _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
                     verts_raw = (
                         item.get("vertices")
                         or item.get("polygon")
@@ -454,7 +535,8 @@ def _normalize_sources(
                     )
                     if isinstance(verts_raw, str):
                         from .source_excel import _parse_vertices
-                        verts = _parse_vertices(verts_raw)
+                        parsed_v = _parse_vertices(verts_raw)
+                        verts = parsed_v if parsed_v else [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]
                     else:
                         verts = [(float(pt[0]), float(pt[1])) for pt in verts_raw]
                     if len(verts) > 3 and verts[0] == verts[-1]:
@@ -479,6 +561,7 @@ def _normalize_sources(
                     pyaermod_sources.append(src_obj)
 
                 elif stype == "OPENPIT":
+                    _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
                     poly_pts = item.get("polygon") or item.get("coordinates")
                     if poly_pts:
                         xs_pit = [float(p[0]) for p in poly_pts]
@@ -832,6 +915,10 @@ def extract_readable_aermod_errors(
                 )
         except Exception:
             pass
+    else:
+        fatal_lines.append(
+            "AERMOD output file 'aermod.out' was not generated. The simulation aborted or failed to execute."
+        )
 
     has_fatal = len(fatal_lines) > 0
     return has_fatal, fatal_lines, warning_lines

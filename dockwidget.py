@@ -541,7 +541,15 @@ class AermodDockWidget(QDockWidget):
         self.btn_run = QPushButton("Run AERMOD")
         self.btn_run.setStyleSheet("font-weight: bold; background-color: #2b78e4; color: white; padding: 8px;")
         self.btn_run.clicked.connect(self._on_run_aermod_clicked)
+        self.btn_run_aermod = self.btn_run  # Alias for compatibility
         btn_run_box.addWidget(self.btn_run)
+
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setStyleSheet("padding: 8px;")
+        self.btn_cancel.setToolTip("Cancel running AERMOD simulation")
+        self.btn_cancel.clicked.connect(self._on_cancel_clicked)
+        btn_run_box.addWidget(self.btn_cancel)
         layout.addLayout(btn_run_box)
 
         self.txt_run_log = QTextEdit()
@@ -685,8 +693,9 @@ class AermodDockWidget(QDockWidget):
             "timeout_seconds": 3600,
         }
 
-        self.btn_run_aermod.setEnabled(False)
-        self.btn_run_aermod.setText("Running AERMOD...")
+        self.btn_run.setEnabled(False)
+        self.btn_run.setText("Running AERMOD...")
+        self.btn_cancel.setEnabled(True)
         self.txt_run_log.append("Executing AERMOD pipeline in background worker...\n")
 
         if HAS_GUI and hasattr(QThread, "start"):
@@ -703,15 +712,37 @@ class AermodDockWidget(QDockWidget):
             except Exception as exc:
                 self._handle_pipeline_error(str(exc))
 
+    def _on_cancel_clicked(self):
+        if self._worker and self._worker.isRunning():
+            self.txt_run_log.append("\n⚠️ Canceling simulation...")
+            try:
+                self._worker.terminate()
+            except Exception:
+                pass
+            self.btn_run.setEnabled(True)
+            self.btn_run.setText("Run AERMOD")
+            self.btn_cancel.setEnabled(False)
+            self.txt_run_log.append("Simulation canceled by user.")
+
+    def closeEvent(self, event):
+        if self._worker and self._worker.isRunning():
+            try:
+                self._worker.terminate()
+            except Exception:
+                pass
+        super().closeEvent(event)
+
     def _handle_pipeline_error(self, err_msg: str):
-        self.btn_run_aermod.setEnabled(True)
-        self.btn_run_aermod.setText("Run AERMOD Dispersion Simulation")
+        self.btn_run.setEnabled(True)
+        self.btn_run.setText("Run AERMOD")
+        self.btn_cancel.setEnabled(False)
         self.txt_run_log.append(f"\n❌ Execution Error: {err_msg}")
         QMessageBox.critical(self, "Pipeline Error", f"AERMOD pipeline failed:\n{err_msg}")
 
     def _handle_pipeline_result(self, result: Dict[str, Any], selected_pollutants: List[str], avg_time: str):
-        self.btn_run_aermod.setEnabled(True)
-        self.btn_run_aermod.setText("Run AERMOD Dispersion Simulation")
+        self.btn_run.setEnabled(True)
+        self.btn_run.setText("Run AERMOD")
+        self.btn_cancel.setEnabled(False)
 
         # Check if multi-pollutant batch or single
         if "runs" in result:

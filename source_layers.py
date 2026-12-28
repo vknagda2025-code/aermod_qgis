@@ -266,7 +266,13 @@ def import_sources_to_qgis_layers(
     wb_crs_str = str(sources_dict.get("crs", "")).strip()
     wb_crs = QgsCoordinateReferenceSystem(wb_crs_str) if wb_crs_str else None
 
+    present_sheets = sources_dict.get("_present_sheets")
+
     for stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT"):
+        # Skip source types whose sheets were not present in the imported workbook
+        if present_sheets is not None and stype not in present_sheets:
+            continue
+
         items = sources_dict.get(stype, [])
         layer_name = LAYER_NAMES[stype]
         matching_layers = proj.mapLayersByName(layer_name)
@@ -288,8 +294,9 @@ def import_sources_to_qgis_layers(
         if wb_crs and wb_crs.isValid() and layer.crs().isValid() and wb_crs != layer.crs():
             transform = QgsCoordinateTransform(wb_crs, layer.crs(), proj)
 
-        # Transactional edit session with undo support and rollback safety
-        layer.startEditing()
+        # Transactional edit session with undo support: leave edit session open so user can review and Undo (Ctrl+Z)
+        if not layer.isEditable():
+            layer.startEditing()
         try:
             if clear_existing:
                 fids = [f.id() for f in layer.getFeatures()]
@@ -302,7 +309,10 @@ def import_sources_to_qgis_layers(
                 for field in layer.fields():
                     fname = field.name()
                     if fname in item:
-                        feat.setAttribute(fname, item[fname])
+                        val = item[fname]
+                        # Handle NULL or None
+                        if val is not None:
+                            feat.setAttribute(fname, val)
 
                 geom = None
                 if stype == "POINT":
@@ -331,27 +341,22 @@ def import_sources_to_qgis_layers(
                         geom = QgsGeometry.fromPolygonXY([pts])
 
                 elif stype == "OPENPIT":
-                    verts = item.get("vertices", [])
-                    if verts and len(verts) >= 3:
-                        pts = [QgsPointXY(float(p[0]), float(p[1])) for p in verts]
-                        if pts[0] != pts[-1]:
-                            pts.append(pts[0])
-                        geom = QgsGeometry.fromPolygonXY([pts])
-                    else:
-                        x = float(item.get("x", 0.0))
-                        y = float(item.get("y", 0.0))
-                        x_dim = float(item.get("x_dimension", 100.0))
-                        y_dim = float(item.get("y_dimension", 100.0))
-                        hx = x_dim / 2.0
-                        hy = y_dim / 2.0
-                        pts = [
-                            QgsPointXY(x - hx, y - hy),
-                            QgsPointXY(x + hx, y - hy),
-                            QgsPointXY(x + hx, y + hy),
-                            QgsPointXY(x - hx, y + hy),
-                            QgsPointXY(x - hx, y - hy),
-                        ]
-                        geom = QgsGeometry.fromPolygonXY([pts])
+                    # Build pit rectangle from center (x, y) and dimensions (x_dimension, y_dimension)
+                    # so that user edits to dimensions in Excel take immediate effect on the map.
+                    x = float(item.get("x", 0.0))
+                    y = float(item.get("y", 0.0))
+                    x_dim = max(10.0, float(item.get("x_dimension", 100.0)))
+                    y_dim = max(10.0, float(item.get("y_dimension", 100.0)))
+                    hx = x_dim / 2.0
+                    hy = y_dim / 2.0
+                    pts = [
+                        QgsPointXY(x - hx, y - hy),
+                        QgsPointXY(x + hx, y - hy),
+                        QgsPointXY(x + hx, y + hy),
+                        QgsPointXY(x - hx, y + hy),
+                        QgsPointXY(x - hx, y - hy),
+                    ]
+                    geom = QgsGeometry.fromPolygonXY([pts])
 
                 if geom and not geom.isEmpty():
                     if transform:
@@ -362,7 +367,7 @@ def import_sources_to_qgis_layers(
             if new_features:
                 layer.addFeatures(new_features)
 
-            layer.commitChanges()
+            # Leave edit session open so the user can review and Undo (Ctrl+Z) in QGIS
             layer.updateExtents()
             counts[stype] = len(new_features)
         except Exception as exc:

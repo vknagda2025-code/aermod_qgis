@@ -26,6 +26,7 @@ from aermod_qgis.core.schema import (
     get_schema_field_names,
     validate_attributes,
     get_effective_emission_rate,
+    is_blank_or_null,
 )
 from aermod_qgis.core.met_converter import (
     excel_to_sfc_pfl,
@@ -45,6 +46,7 @@ from aermod_qgis.core.aermod_runner import (
     parse_plotfile_to_csv_and_geojson,
     run_aermod_pipeline,
     run_multi_pollutant_pipeline,
+    sanitize_group_tag,
 )
 
 
@@ -1344,8 +1346,8 @@ def test_roundtrip_all_geometries_and_attributes(tmp_path: Path):
     assert pit["pit_depth"] == 30.0
 
 
-def test_real_aermod_output_parser_success_and_failure(tmp_path: Path):
-    """Verify error parser detects success, met error MX E450, and incomplete runs."""
+def test_synthetic_aermod_output_parser_branches(tmp_path: Path):
+    """Verify synthetic error parser detects success, met error MX E450, and incomplete runs."""
     # Case A: Successful run
     dir_success = tmp_path / "success"
     dir_success.mkdir()
@@ -1391,8 +1393,8 @@ def test_real_aermod_output_parser_success_and_failure(tmp_path: Path):
     assert any("did not finish successfully" in f.lower() for f in fatals_ab)
 
 
-def test_epa_benchmark_test_case_verification(tmp_path: Path):
-    """Verify benchmark .inp deck generation and standard EPA .PLT output conversion."""
+def test_plotfile_format_and_contour_generation(tmp_path: Path):
+    """Verify standard plotfile format parsing into CSV and GeoJSON contours using synthetic sample."""
     epa_plt = """* AERMOD ( 23132): EPA AERMOD TEST BENCHMARK
 * MODELING OPTIONS USED:
 *    CONC      FLAT
@@ -1548,4 +1550,215 @@ def test_pre_run_check_validates_all_pollutants(tmp_path: Path):
     ok_so2, err_so2, _ = validate_aermod_pre_run(sources, sfc_dummy, pfl_dummy, pollutant="SO2")
     assert ok_so2 is False
     assert any("so2" in e.lower() for e in err_so2)
+
+
+def test_hour_24_date_shift_end_of_hour(tmp_path: Path):
+    """Verify that under 'end_of_hour' convention, midnight 00:00:00 is written as Hour 24 of the preceding day.
+
+    For example, 2025-12-02 00:00:00 becomes 2025-12-01 Hour 24, followed by 2025-12-02 01:00:00 as Day 2 Hour 1,
+    maintaining strict chronological 1..24 sequence for every day in AERMOD surface/profile files.
+    """
+    df = pd.DataFrame({
+        "datetime": ["2025-12-01 23:00:00", "2025-12-02 00:00:00", "2025-12-02 01:00:00"],
+        "wd": [180.0, 190.0, 200.0],
+        "ws": [3.0, 2.5, 3.2],
+        "temp_c": [20.0, 19.5, 19.0],
+        "rh": [60.0, 65.0, 70.0],
+        "cloud": [3.0, 4.0, 2.0],
+    })
+    xlsx_path = tmp_path / "midnight_shift.xlsx"
+    df.to_excel(xlsx_path, index=False)
+    out_dir = tmp_path / "met_out"
+    sfc_p, pfl_p = excel_to_sfc_pfl(
+        xlsx_path, out_dir, lat=20.0, lon=78.0, hour_convention="end_of_hour"
+    )
+    sfc_parsed = read_surface_file(sfc_p)
+    sfc_df = sfc_parsed["data"]
+    assert len(sfc_df) == 3
+
+    # Row 0: 2025-12-01 23:00 -> Year 25, Month 12, Day 1, Hour 23
+    r0 = sfc_df.iloc[0]
+    assert int(r0["year"]) == 25 and int(r0["month"]) == 12 and int(r0["day"]) == 1 and int(r0["hour"]) == 23
+
+    # Row 1: 2025-12-02 00:00 -> Year 25, Month 12, Day 1, Hour 24 (shifted back 1 day!)
+    r1 = sfc_df.iloc[1]
+    assert int(r1["year"]) == 25 and int(r1["month"]) == 12 and int(r1["day"]) == 1 and int(r1["hour"]) == 24
+
+    # Row 2: 2025-12-02 01:00 -> Year 25, Month 12, Day 2, Hour 1
+    r2 = sfc_df.iloc[2]
+    assert int(r2["year"]) == 25 and int(r2["month"]) == 12 and int(r2["day"]) == 2 and int(r2["hour"]) == 1
+
+
+def test_qgis_null_handled_as_blank():
+    """Verify that QGIS NULL string values ('NULL', '<NULL>') and unpopulated fields
+    are treated as blank rather than crashing with ValueError: Invalid float value 'NULL'.
+    """
+    raw_pt = {
+        "source_id": "P_NULL",
+        "emis_rate": "NULL",
+        "emis_pm10": "<NULL>",
+        "emis_so2": "NONE",
+        "emis_nox": "nan",
+        "release_h": "NULL",
+        "diam_m": 2.0,
+    }
+    validated = validate_attributes("POINT", raw_pt)
+    assert validated["source_id"] == "P_NULL"
+    assert validated["emis_rate"] is None
+    assert validated["emis_pm10"] is None
+    assert validated["emis_so2"] is None
+    assert validated["emis_nox"] is None
+    # release_h gets default 10.0 because input was NULL
+    assert validated["release_h"] == 10.0
+    assert validated["diam_m"] == 2.0
+
+    # get_effective_emission_rate returns None when all rates are NULL/blank
+    assert get_effective_emission_rate(validated, "PM10") is None
+    assert get_effective_emission_rate(validated, "SO2") is None
+
+    # Test is_blank_or_null with various mock / sentinel objects
+    class MockQVariantNull:
+        def isNull(self):
+            return True
+        def __str__(self):
+            return "NULL"
+
+    assert is_blank_or_null(MockQVariantNull()) is True
+    assert is_blank_or_null(None) is True
+    assert is_blank_or_null(float("nan")) is True
+    assert is_blank_or_null("") is True
+    assert is_blank_or_null("   ") is True
+    assert is_blank_or_null("NULL") is True
+    assert is_blank_or_null("<NULL>") is True
+    assert is_blank_or_null("None") is True
+
+
+def test_missing_sheets_skipped_in_excel_import(tmp_path: Path):
+    """Verify that importing a workbook containing only a POINT sheet records
+    _present_sheets accurately and leaves omitted sheets empty without modifying them.
+    """
+    df_point = pd.DataFrame([{
+        "source_id": "STACK_SOLO",
+        "x": 650000.0,
+        "y": 2500000.0,
+        "emis_rate": 5.0,
+        "release_h": 30.0,
+    }])
+    xlsx_path = tmp_path / "only_point.xlsx"
+    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+        df_point.to_excel(writer, sheet_name="POINT", index=False)
+
+    imported = import_sources_from_excel(xlsx_path)
+    assert "_present_sheets" in imported
+    assert imported["_present_sheets"] == ["POINT"]
+    assert len(imported["POINT"]) == 1
+    assert len(imported["LINE"]) == 0
+    assert len(imported["AREAPOLY"]) == 0
+    assert len(imported["OPENPIT"]) == 0
+
+
+def test_bad_coordinates_stop_with_sheet_and_row(tmp_path: Path):
+    """Verify that missing coordinates or invalid vertex strings in source Excel raise
+    ValueError specifying the exact sheet name and row number.
+    """
+    # 1. Blank X coordinate on POINT sheet row 2 (header = row 1, data row = row 2)
+    df_bad_pt = pd.DataFrame([{
+        "source_id": "BAD_PT",
+        "x": None,
+        "y": 2500000.0,
+        "emis_rate": 5.0,
+    }])
+    xlsx_pt = tmp_path / "bad_point_coord.xlsx"
+    with pd.ExcelWriter(xlsx_pt, engine="openpyxl") as writer:
+        df_bad_pt.to_excel(writer, sheet_name="POINT", index=False)
+
+    with pytest.raises(ValueError, match=r"Sheet 'POINT' Row 2.*Missing or blank coordinate"):
+        import_sources_from_excel(xlsx_pt)
+
+    # 2. Incomplete coordinates on LINE sheet row 2
+    df_bad_line = pd.DataFrame([{
+        "source_id": "BAD_LINE",
+        "x_start": 650000.0,
+        "y_start": 2500000.0,
+        "x_end": None,
+        "y_end": 2500500.0,
+    }])
+    xlsx_line = tmp_path / "bad_line_coord.xlsx"
+    with pd.ExcelWriter(xlsx_line, engine="openpyxl") as writer:
+        df_bad_line.to_excel(writer, sheet_name="LINE", index=False)
+
+    with pytest.raises(ValueError, match=r"Sheet 'LINE' Row 2.*Missing or incomplete coordinates"):
+        import_sources_from_excel(xlsx_line)
+
+
+def test_bent_roads_modeled_as_multi_segment_lines():
+    """Verify that a bent road with >=3 vertices is segmented into individual LineSource
+    elements with emissions divided proportionally by segment length, and each segment ID
+    is registered in the source group.
+    """
+    # 4 vertices -> 3 segments
+    # Segment 1: (0, 0) to (100, 0), length = 100m
+    # Segment 2: (100, 0) to (100, 100), length = 100m
+    # Segment 3: (100, 100) to (200, 100), length = 100m
+    # Total length = 300m. Width = 10m -> Total area = 3000 m2.
+    # Total emission rate = 3.0 g/s -> Area flux = 3.0 / 3000 = 0.001 g/(s·m2).
+    sources = {
+        "LINE": [{
+            "source_id": "HAUL_MAIN",
+            "src_group": "TRANSPORT",
+            "emis_rate": 3.0,
+            "release_h": 2.0,
+            "width_m": 10.0,
+            "init_sz": 1.5,
+            "base_elev": 10.0,
+            "vertices": [
+                (0.0, 0.0),
+                (100.0, 0.0),
+                (100.0, 100.0),
+                (200.0, 100.0),
+            ]
+        }]
+    }
+
+    inp = generate_aermod_inp(
+        sources_data=sources,
+        sfc_filename="site.sfc",
+        pfl_filename="site.pfl",
+        pollutant="PM10",
+    )
+
+    # 1. Verify 3 segment source definitions exist with suffix IDs
+    assert "LOCATION  HAUL_MAIN_1 LINE" in inp
+    assert "LOCATION  HAUL_MAIN_2 LINE" in inp
+    assert "LOCATION  HAUL_MAIN_3 LINE" in inp
+
+    # 2. Verify all 3 segment IDs are assigned to the group in SRCGROUP (sanitized to <=8 chars)
+    assert "SRCGROUP  TRANSP_T" in inp
+    assert "HAUL_MAIN_1" in inp
+    assert "HAUL_MAIN_2" in inp
+    assert "HAUL_MAIN_3" in inp
+
+    # 3. Verify area-normalized flux 0.001 g/(s·m2) is applied
+    assert "0.001000" in inp or "1.000000E-03" in inp or "1.0000E-03" in inp
+
+
+def test_missing_aermod_out_flagged_as_fatal(tmp_path: Path):
+    """Verify that extract_readable_aermod_errors treats a missing aermod.out as fatal."""
+    empty_run_dir = tmp_path / "empty_run"
+    empty_run_dir.mkdir()
+    has_fatal, fatals, warns = extract_readable_aermod_errors(empty_run_dir)
+    assert has_fatal is True
+    assert any("aermod.out" in f and ("not generated" in f.lower() or "not found" in f.lower()) for f in fatals)
+
+
+def test_group_names_no_collision():
+    """Verify sanitize_group_tag truncates to <=8 chars while avoiding collisions."""
+    g1 = sanitize_group_tag("HAUL_ROAD_N")
+    g2 = sanitize_group_tag("HAUL_ROAD_S")
+    assert len(g1) <= 8
+    assert len(g2) <= 8
+    assert g1 != g2
+    assert g1 == "HAUL_R_N"
+    assert g2 == "HAUL_R_S"
+
 
