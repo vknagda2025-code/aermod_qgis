@@ -78,24 +78,34 @@ def _extract_crs_name(sources_data: Any) -> str:
     return "EPSG:32644"
 
 
-def _is_geographic_crs(crs_name: str, bbox: Optional[Tuple[float, float, float, float]] = None) -> Tuple[bool, str]:
-    """Check if a CRS uses angular geographic degrees (e.g. EPSG:4326, EPSG:4269, CRS84).
+def _is_unsupported_crs(crs_name: str, bbox: Optional[Tuple[float, float, float, float]] = None) -> Tuple[bool, str]:
+    """Check if a CRS is unsupported by AERMOD (geographic degrees or non-metric units like feet).
 
-    Returns (is_geographic, description_reason).
+    Returns (is_unsupported, description_reason).
     """
     c_str = str(crs_name).strip().upper()
 
-    # 1. Obvious angular / degree keywords
+    # 1. Non-metric units (feet, survey feet)
+    if any(k in c_str.lower() for k in ("foot", "feet", "ft", "us-ft")):
+        return True, f"CRS '{crs_name}' uses non-metric units (feet). AERMOD requires Cartesian coordinates in meters (e.g. UTM)."
+
+    # 2. Known State Plane / Feet EPSG codes (e.g. EPSG:2263 - NAD83 / New York Long Island ftUS)
+    known_feet_codes = ("2263", "2225", "2226", "2227", "2228", "2229", "2230", "2260", "2261", "2262", "2918", "3435")
+    if any(code in c_str for code in known_feet_codes):
+        if "UTM" not in c_str:
+            return True, f"CRS '{crs_name}' is a projected system in US Survey Feet. AERMOD requires coordinates in meters."
+
+    # 3. Obvious angular / degree keywords
     if any(k in c_str.lower() for k in ("degree", "deg", "geographic", "latlon", "lat/lon", "latitude")):
         return True, f"CRS definition specifies angular degrees ({crs_name})"
 
-    # 2. Known geographic coordinate systems (unless explicit projected UTM zone is mentioned)
+    # 4. Known geographic coordinate systems (unless explicit projected UTM zone is mentioned)
     geo_codes = ("4326", "4269", "4267", "4759", "4979", "CRS84", "CRS:84", "OGC:CRS84")
     if any(code in c_str for code in geo_codes):
         if "UTM" not in c_str and "ZONE" not in c_str and "PROJ" not in c_str:
             return True, f"Known geographic coordinate system ({crs_name})"
 
-    # 3. Use pyproj inspection if available
+    # 5. Use pyproj inspection if available
     try:
         import pyproj
         alias = crs_name.strip()
@@ -104,10 +114,14 @@ def _is_geographic_crs(crs_name: str, bbox: Optional[Tuple[float, float, float, 
         proj_crs = pyproj.CRS.from_user_input(alias)
         if proj_crs.is_geographic:
             return True, f"Geographic CRS '{crs_name}' uses angular degrees"
+        for axis in proj_crs.axis_info:
+            uname = axis.unit_name.lower()
+            if any(k in uname for k in ("foot", "feet", "ft", "yard", "mile")):
+                return True, f"CRS '{crs_name}' uses non-metric units ({axis.unit_name}). AERMOD requires Cartesian coordinates in meters (e.g. UTM)."
     except Exception:
         pass
 
-    # 4. Bounding box heuristic: if all coordinates are within [-180, 180] and [-90, 90]
+    # 6. Bounding box heuristic: if all coordinates are within [-180, 180] and [-90, 90]
     # and not explicitly projected UTM
     if bbox is not None:
         min_x, min_y, max_x, max_y = bbox
@@ -123,6 +137,11 @@ def _is_geographic_crs(crs_name: str, bbox: Optional[Tuple[float, float, float, 
             return True, f"Source coordinates lie within decimal degree bounds ({min_x:.4f}, {min_y:.4f})"
 
     return False, ""
+
+
+def _is_geographic_crs(crs_name: str, bbox: Optional[Tuple[float, float, float, float]] = None) -> Tuple[bool, str]:
+    """Compatibility alias for _is_unsupported_crs."""
+    return _is_unsupported_crs(crs_name, bbox=bbox)
 
 
 POLLUTANT_MAP: Dict[str, str] = {
@@ -740,15 +759,15 @@ def extract_readable_aermod_errors(
                     if not s or s.startswith("***"):
                         continue
                     # Match AERMOD error pattern: pathway prefix + E### or ERROR:
-                    # Require pathway prefix (CO|SO|RE|ME|OU|TG|CA) so source IDs like E101 are not matched
+                    # Require pathway prefix (CO|SO|RE|ME|OU|TG|CA|MX|EV|AP) so source IDs like E101 are not matched
                     is_fatal = bool(
-                        re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA)\s+E\d{3}\b", s)
+                        re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA|MX|EV|AP)\s+E\d{3}\b", s)
                         or "FATAL ERROR" in s.upper()
                         or s.startswith("ERROR:")
                         or s.startswith("*   ERROR:")
                     )
                     is_warning = bool(
-                        re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA)\s+W\d{3}\b", s)
+                        re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA|MX|EV|AP)\s+W\d{3}\b", s)
                         or "WARNING" in s.upper()
                     )
                     if is_fatal:
@@ -760,12 +779,15 @@ def extract_readable_aermod_errors(
         except Exception:
             pass
 
-    # 2. Check aermod.out summary blocks
+    # 2. Check aermod.out summary blocks and verify successful completion
     out_file = directory / "aermod.out"
     if out_file.is_file():
         try:
             with open(out_file, "r", encoding="latin-1", errors="replace") as f:
                 content = f.read()
+
+            # Verify if AERMOD finished successfully
+            completed_successfully = "AERMOD FINISHES SUCCESSFULLY" in content.upper()
 
             # Find Fatal Error section
             fatal_match = re.search(
@@ -792,15 +814,22 @@ def extract_readable_aermod_errors(
                 if not s or s.startswith("***") or s.startswith("---"):
                     continue
                 if (
-                    re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA)\s+E\d{3}\b", s)
+                    re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA|MX|EV|AP)\s+E\d{3}\b", s)
                     or s.startswith("*   ERROR:")
                     or s.startswith("ERROR:")
                 ):
                     if s not in fatal_lines:
                         fatal_lines.append(s)
-                elif re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA)\s+W\d{3}\b", s):
+                elif re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA|MX|EV|AP)\s+W\d{3}\b", s):
                     if s not in warning_lines and s not in fatal_lines:
                         warning_lines.append(s)
+
+            # If AERMOD did not finish successfully and no specific error line was matched,
+            # record a fatal error pointing to incomplete execution
+            if not completed_successfully and len(fatal_lines) == 0:
+                fatal_lines.append(
+                    "AERMOD did not finish successfully: completion message 'AERMOD Finishes Successfully' not found in aermod.out."
+                )
         except Exception:
             pass
 
@@ -941,6 +970,7 @@ def run_aermod_pipeline(
     avg_time: Union[int, str] = 24,
     grid_spacing: float = 100.0,
     grid_radius: float = 1000.0,
+    timeout_seconds: Optional[int] = 3600,
 ) -> Dict[str, Any]:
     """Execute AERMOD simulation with Pre-Run Validation, Clean Execution & Per-Group Contours."""
     # Delegate multi-pollutant runs
@@ -957,6 +987,7 @@ def run_aermod_pipeline(
                 avg_time=avg_time,
                 grid_spacing=grid_spacing,
                 grid_radius=grid_radius,
+                timeout_seconds=timeout_seconds,
             )
         elif len(pollutant) == 1:
             pollutant = pollutant[0]
@@ -994,21 +1025,29 @@ def run_aermod_pipeline(
             "errors": errors,
         }
 
-    # =========================================================================
-    # 2. Clean Up Plugin's Own Artifacts (Do NOT delete user data like baseline CSVs/GeoJSONs)
-    # =========================================================================
-    plugin_patterns = (
-        "aermod*.plt",
-        "results*.csv",
-        "contours*.geojson",
-        "aermod.out",
-        "aermod.err",
-        "aermod.inp",
-    )
-    for pattern in plugin_patterns:
-        for old_file in out_dir.glob(pattern):
+    # Clean only exact plugin-generated output files (NEVER delete user files like baseline CSVs/GeoJSONs)
+    exact_targets = [
+        out_dir / "aermod.inp",
+        out_dir / "aermod.out",
+        out_dir / "aermod.err",
+        out_dir / "aermod.plt",
+        out_dir / "aermod_ALL.plt",
+        out_dir / "results.csv",
+        out_dir / "contours.geojson",
+    ]
+    _, _, group_mapping_clean = _normalize_sources(sources_geojson_dict, pollutant=str(pollutant))
+    for grp in group_mapping_clean.keys():
+        clean_grp = re.sub(r"[^A-Z0-9_]", "", str(grp).strip().upper())[:8]
+        if clean_grp and clean_grp != "ALL":
+            exact_targets.extend([
+                out_dir / f"aermod_{clean_grp}.plt",
+                out_dir / f"results_{clean_grp}.csv",
+                out_dir / f"contours_{clean_grp}.geojson",
+            ])
+    for target_f in exact_targets:
+        if target_f.is_file():
             try:
-                old_file.unlink()
+                target_f.unlink()
             except Exception:
                 pass
 
@@ -1122,12 +1161,12 @@ def run_aermod_pipeline(
             cwd=str(out_dir),
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=timeout_seconds,
         )
         if proc.returncode != 0:
             errors.append(f"AERMOD binary exited with non-zero exit code: {proc.returncode}")
     except subprocess.TimeoutExpired:
-        errors.append("AERMOD execution timed out after 300 seconds.")
+        errors.append(f"AERMOD execution timed out after {timeout_seconds} seconds.")
         return {
             "ok": False,
             "out_file": str(out_file),
@@ -1251,6 +1290,7 @@ def run_multi_pollutant_pipeline(
     avg_time: Union[int, str] = 24,
     grid_spacing: float = 100.0,
     grid_radius: float = 1000.0,
+    timeout_seconds: Optional[int] = 3600,
 ) -> Dict[str, Any]:
     """Execute multi-pollutant (Multi-Chem) simulation runs in batch.
 
@@ -1293,6 +1333,7 @@ def run_multi_pollutant_pipeline(
             avg_time=avg_time,
             grid_spacing=grid_spacing,
             grid_radius=grid_radius,
+            timeout_seconds=timeout_seconds,
         )
         runs[pol] = res
         for w in res.get("warnings", []):

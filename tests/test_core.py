@@ -1164,6 +1164,7 @@ def test_source_named_e101_not_flagged_as_fatal_error(tmp_path: Path):
         "   *** SUMMARY OF EMISSION SOURCES ***\n"
         "   Source ID: E101, Type: POINT, Stack Height: 30.00 m\n"
         "   Source ID: E102, Type: POINT, Stack Height: 45.00 m\n"
+        "   *** AERMOD Finishes Successfully ***\n"
     )
     has_fatal, fatal_msgs, warning_msgs = extract_readable_aermod_errors(tmp_path)
     assert has_fatal is False
@@ -1202,3 +1203,349 @@ def test_sfc_start_year_detection_from_full_path(tmp_path: Path):
     sfc_path.write_text(sfc_content)
     detected = _detect_sfc_start_year(str(sfc_path))
     assert detected == 2025
+
+
+def test_roundtrip_all_geometries_and_attributes(tmp_path: Path):
+    """Verify Excel export and import round-trip preserves multi-vertex geometries and all attributes."""
+    bent_road_vertices = [
+        (500100.0, 4000100.0),
+        (500300.0, 4000250.0),
+        (500450.0, 4000400.0),
+        (500600.0, 4000600.0),
+    ]
+    poly_vertices = [
+        (499500.0, 3999500.0),
+        (499800.0, 3999500.0),
+        (499800.0, 3999800.0),
+        (499500.0, 3999800.0),
+    ]
+    pit_vertices = [
+        (500800.0, 4000800.0),
+        (501000.0, 4000800.0),
+        (501000.0, 4001000.0),
+        (500800.0, 4001000.0),
+    ]
+    original_sources = {
+        "crs": "EPSG:32644",
+        "POINT": [{
+            "source_id": "P_MAIN",
+            "src_group": "PLANT",
+            "x": 500200.0,
+            "y": 4000200.0,
+            "emis_rate": 12.5,
+            "emis_pm10": 10.0,
+            "emis_pm25": 4.5,
+            "emis_so2": 8.0,
+            "emis_nox": 15.0,
+            "release_h": 45.0,
+            "temp_k": 420.0,
+            "exit_vel": 19.5,
+            "diam_m": 2.2,
+            "base_elev": 15.0,
+        }],
+        "LINE": [{
+            "source_id": "L_BENT_ROAD",
+            "src_group": "HAUL",
+            "vertices": bent_road_vertices,
+            "x_start": 500100.0,
+            "y_start": 4000100.0,
+            "x_end": 500600.0,
+            "y_end": 4000600.0,
+            "emis_rate": 3.5,
+            "release_h": 1.5,
+            "init_sy": 6.0,
+            "init_sz": 1.2,
+            "width_m": 14.0,
+            "base_elev": 5.0,
+        }],
+        "AREAPOLY": [{
+            "source_id": "A_DUMP",
+            "src_group": "MINING",
+            "vertices": poly_vertices,
+            "emis_rate": 2.8,
+            "release_h": 2.0,
+            "init_sz": 1.5,
+            "base_elev": 8.0,
+        }],
+        "OPENPIT": [{
+            "source_id": "PIT_NORTH",
+            "src_group": "MINING",
+            "x": 500800.0,
+            "y": 4000800.0,
+            "x_dimension": 200.0,
+            "y_dimension": 200.0,
+            "pit_depth": 30.0,
+            "emis_rate": 7.0,
+            "release_h": 0.0,
+            "base_elev": 10.0,
+            "vertices": pit_vertices,
+        }],
+    }
+
+    xlsx_path = tmp_path / "roundtrip_test.xlsx"
+    export_sources_to_excel(original_sources, xlsx_path)
+    assert xlsx_path.is_file()
+
+    warnings = []
+    imported = import_sources_from_excel(xlsx_path, strict=True, warnings=warnings)
+    assert len(warnings) == 0
+
+    # 1. Check CRS
+    assert imported["crs"] == "EPSG:32644"
+
+    # 2. Check POINT
+    assert len(imported["POINT"]) == 1
+    pt = imported["POINT"][0]
+    assert pt["source_id"] == "P_MAIN"
+    assert pt["src_group"] == "PLANT"
+    assert pt["x"] == 500200.0
+    assert pt["y"] == 4000200.0
+    assert pt["emis_rate"] == 12.5
+    assert pt["emis_pm10"] == 10.0
+    assert pt["emis_pm25"] == 4.5
+    assert pt["emis_so2"] == 8.0
+    assert pt["emis_nox"] == 15.0
+    assert pt["release_h"] == 45.0
+    assert pt["diam_m"] == 2.2
+
+    # 3. Check LINE: multi-vertex preservation
+    assert len(imported["LINE"]) == 1
+    line = imported["LINE"][0]
+    assert line["source_id"] == "L_BENT_ROAD"
+    assert line["src_group"] == "HAUL"
+    assert "vertices" in line
+    assert len(line["vertices"]) == 4
+    for orig_v, imp_v in zip(bent_road_vertices, line["vertices"]):
+        assert pytest.approx(orig_v[0], abs=0.01) == imp_v[0]
+        assert pytest.approx(orig_v[1], abs=0.01) == imp_v[1]
+    assert pytest.approx(line["x_start"], abs=0.01) == 500100.0
+    assert pytest.approx(line["y_start"], abs=0.01) == 4000100.0
+    assert pytest.approx(line["x_end"], abs=0.01) == 500600.0
+    assert pytest.approx(line["y_end"], abs=0.01) == 4000600.0
+    assert line["width_m"] == 14.0
+
+    # 4. Check AREAPOLY: vertices
+    assert len(imported["AREAPOLY"]) == 1
+    poly = imported["AREAPOLY"][0]
+    assert poly["source_id"] == "A_DUMP"
+    assert len(poly["vertices"]) == 4
+    for orig_v, imp_v in zip(poly_vertices, poly["vertices"]):
+        assert pytest.approx(orig_v[0], abs=0.01) == imp_v[0]
+        assert pytest.approx(orig_v[1], abs=0.01) == imp_v[1]
+
+    # 5. Check OPENPIT: coordinates & dimensions
+    assert len(imported["OPENPIT"]) == 1
+    pit = imported["OPENPIT"][0]
+    assert pit["source_id"] == "PIT_NORTH"
+    assert pit["x"] == 500800.0
+    assert pit["y"] == 4000800.0
+    assert pit["x_dimension"] == 200.0
+    assert pit["y_dimension"] == 200.0
+    assert pit["pit_depth"] == 30.0
+
+
+def test_real_aermod_output_parser_success_and_failure(tmp_path: Path):
+    """Verify error parser detects success, met error MX E450, and incomplete runs."""
+    # Case A: Successful run
+    dir_success = tmp_path / "success"
+    dir_success.mkdir()
+    (dir_success / "aermod.out").write_text(
+        "AERMOD - VERSION 23132\n"
+        "*** FATAL ERROR MESSAGES ***\n"
+        "*** WARNING MESSAGES ***\n"
+        "   ME W205 Wind speed calm replacement applied\n"
+        "*** AERMOD Finishes Successfully ***\n"
+    )
+    (dir_success / "aermod.err").write_text("   W205 ME: Wind speed calm replacement\n")
+    has_fatal, fatals, warns = extract_readable_aermod_errors(dir_success)
+    assert has_fatal is False
+    assert len(fatals) == 0
+    assert len(warns) == 1
+    assert "W205" in warns[0]
+
+    # Case B: Met error MX E450
+    dir_mx = tmp_path / "met_error"
+    dir_mx.mkdir()
+    (dir_mx / "aermod.out").write_text(
+        "AERMOD - VERSION 23132\n"
+        "*** FATAL ERROR MESSAGES ***\n"
+        "   MX E450 Met Data Error: Missing profile record at hour 14\n"
+        "*** END OF MESSAGES ***\n"
+    )
+    (dir_mx / "aermod.err").write_text(
+        "   E450 MX: Missing profile record at hour 14\n"
+    )
+    has_fatal_mx, fatals_mx, _ = extract_readable_aermod_errors(dir_mx)
+    assert has_fatal_mx is True
+    assert any("E450" in f and "MX" in f for f in fatals_mx)
+
+    # Case C: Aborted run missing completion banner
+    dir_aborted = tmp_path / "aborted"
+    dir_aborted.mkdir()
+    (dir_aborted / "aermod.out").write_text(
+        "AERMOD - VERSION 23132\n"
+        "Setup finished, processing hour 1...\n"
+    )
+    has_fatal_ab, fatals_ab, _ = extract_readable_aermod_errors(dir_aborted)
+    assert has_fatal_ab is True
+    assert any("did not finish successfully" in f.lower() for f in fatals_ab)
+
+
+def test_epa_benchmark_test_case_verification(tmp_path: Path):
+    """Verify benchmark .inp deck generation and standard EPA .PLT output conversion."""
+    epa_plt = """* AERMOD ( 23132): EPA AERMOD TEST BENCHMARK
+* MODELING OPTIONS USED:
+*    CONC      FLAT
+* PLOT FILE OF 24-HR VALUES FOR SOURCE GROUP: ALL
+* FOR A TOTAL OF   4 RECEPTORS.
+* FORMAT: (3(1X,F13.5),3(1X,F8.2),2X,A6,2X,A8,2X,A5,1X,A8,2X,A8)
+*   X            Y        AVERAGE CONC    ZELEV   ZHILL   ZFLAG    AVE    GRP       RANK    NET ID    DATE(CONC)
+* ____________  ____________  ____________  ______  ______  ______  ______  ________  ______  ________  __________
+    100.00000    100.00000       5.12345    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     25010124
+    200.00000    100.00000      12.67890    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     25010124
+    100.00000    200.00000      25.43210    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     25010124
+    200.00000    200.00000       8.90123    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     25010124
+"""
+    plt_file = tmp_path / "epa_benchmark.plt"
+    plt_file.write_text(epa_plt)
+    csv_file = tmp_path / "epa_results.csv"
+    geojson_file = tmp_path / "epa_contours.geojson"
+
+    parse_plotfile_to_csv_and_geojson(
+        plt_path=plt_file,
+        csv_out_path=csv_file,
+        geojson_out_path=geojson_file,
+        crs_name="EPSG:32633",
+        group_name="ALL",
+    )
+    assert csv_file.is_file()
+    assert geojson_file.is_file()
+
+    df = pd.read_csv(csv_file)
+    assert len(df) == 4
+    assert df["max_conc"].max() == pytest.approx(25.43210)
+    assert df["x"].min() == pytest.approx(100.0)
+
+    with open(geojson_file, "r", encoding="utf-8") as f:
+        geo = json.load(f)
+    assert geo["type"] == "FeatureCollection"
+    assert len(geo["features"]) >= 1
+
+
+def test_unreadable_values_raise_error():
+    """Verify that unreadable or unit-suffixed values like '35 m' or '150 C' raise clear ValueError."""
+    with pytest.raises(ValueError, match=r"Invalid float value '35 m' for field 'release_h'"):
+        validate_attributes("POINT", {"source_id": "P1", "release_h": "35 m"})
+
+    with pytest.raises(ValueError, match=r"Invalid float value '150 C' for field 'temp_k'"):
+        validate_attributes("POINT", {"source_id": "P1", "temp_k": "150 C"})
+
+    with pytest.raises(ValueError, match=r"Invalid float value '18 m/s' for field 'exit_vel'"):
+        validate_attributes("POINT", {"source_id": "P1", "exit_vel": "18 m/s"})
+
+    with pytest.raises(ValueError, match=r"Invalid float value '12 meters' for field 'width_m'"):
+        validate_attributes("LINE", {"source_id": "L1", "width_m": "12 meters"})
+
+
+def test_feet_crs_blocked_epsg2263(tmp_path: Path):
+    """Verify non-metric coordinate systems in feet (EPSG:2263) are rejected with clear message."""
+    sfc_dummy = tmp_path / "test.sfc"
+    pfl_dummy = tmp_path / "test.pfl"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+
+    srcs_feet = {
+        "crs": "EPSG:2263",  # NAD83 / New York Long Island (ftUS)
+        "POINT": [{"source_id": "P1", "x": 1000000.0, "y": 200000.0, "emis_rate": 2.0}],
+    }
+    is_valid, errors, _ = validate_aermod_pre_run(
+        sources_data=srcs_feet,
+        sfc_path=sfc_dummy,
+        pfl_path=pfl_dummy,
+        pollutant="PM10",
+    )
+    assert is_valid is False
+    assert any("metric" in e.lower() or "feet" in e.lower() or "foot" in e.lower() for e in errors)
+
+
+def test_iso_and_dot_date_formats():
+    """Verify 2025.01.02 and 20250102 parse as Jan 2, 2025 (not Feb 1) with dayfirst=True."""
+    df = pd.DataFrame({
+        "datetime": ["2025.01.02 01:00", "20250102 02:00"],
+        "wd": [180.0, 190.0],
+        "ws": [3.0, 3.5],
+        "temp_c": [22.0, 21.5],
+        "rh": [60.0, 65.0],
+        "cloud": [5.0, 5.0],
+    })
+    clean_df, report = validate_and_clean_met_dataframe(
+        df,
+        matched_cols={"datetime": "datetime", "wd": "wd", "ws": "ws", "temp_c": "temp_c", "rh": "rh", "cloud": "cloud"},
+        dayfirst=True,
+    )
+    assert report.is_valid
+    d0 = clean_df["_clean_dt"][0]
+    d1 = clean_df["_clean_dt"][1]
+    assert d0.year == 2025 and d0.month == 1 and d0.day == 2
+    assert d1.year == 2025 and d1.month == 1 and d1.day == 2
+
+
+def test_exact_file_cleanup_preserves_user_files(tmp_path: Path):
+    """Verify results_baseline_aaq.csv and contours_dem_5m.geojson are preserved by exact cleanup."""
+    out_dir = tmp_path / "run_dir"
+    out_dir.mkdir()
+
+    # User files that previously matched broad wildcards results*.csv and contours*.geojson
+    user_csv = out_dir / "results_baseline_aaq.csv"
+    user_geo = out_dir / "contours_dem_5m.geojson"
+    user_csv.write_text("site,baseline_pm10\nS1,42.0\n")
+    user_geo.write_text('{"type": "FeatureCollection", "features": []}')
+
+    sfc_dummy = tmp_path / "site.sfc"
+    pfl_dummy = tmp_path / "site.pfl"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+
+    sources = {
+        "POINT": [{"source_id": "P1", "x": 100.0, "y": 100.0, "emis_rate": 1.0}]
+    }
+
+    # Run pipeline (binary will be missing, but cleanup executes after pre-run validation passes)
+    res = run_aermod_pipeline(
+        sources_geojson_dict=sources,
+        sfc_path=sfc_dummy,
+        pfl_path=pfl_dummy,
+        dem_path=None,
+        output_dir=out_dir,
+        bin_dir=tmp_path / "bin",
+    )
+    assert user_csv.is_file(), "results_baseline_aaq.csv was accidentally deleted!"
+    assert user_geo.is_file(), "contours_dem_5m.geojson was accidentally deleted!"
+
+
+def test_pre_run_check_validates_all_pollutants(tmp_path: Path):
+    """Verify pre-run validation validates every selected pollutant in multi-pollutant setup."""
+    sfc_dummy = tmp_path / "site.sfc"
+    pfl_dummy = tmp_path / "site.pfl"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+
+    sources = {
+        "POINT": [{
+            "source_id": "STACK_1",
+            "x": 100.0,
+            "y": 100.0,
+            "emis_rate": None,
+            "emis_pm10": 4.0,
+            "emis_so2": None,  # Missing SO2
+        }]
+    }
+    # Validate PM10 -> Valid
+    ok_pm10, err_pm10, _ = validate_aermod_pre_run(sources, sfc_dummy, pfl_dummy, pollutant="PM10")
+    assert ok_pm10 is True
+
+    # Validate SO2 -> Invalid
+    ok_so2, err_so2, _ = validate_aermod_pre_run(sources, sfc_dummy, pfl_dummy, pollutant="SO2")
+    assert ok_so2 is False
+    assert any("so2" in e.lower() for e in err_so2)
+

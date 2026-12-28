@@ -355,7 +355,8 @@ cd aermod_qgis
 pytest tests/test_core.py -v
 ```
 
-### Included Test Suite (13 Scenarios)
+### Included Test Suite (38 Scenarios)
+The headless unit test suite (`tests/test_core.py`) covers 38 comprehensive scenarios:
 1. `test_schema_definitions`: Validates schema fields and `src_group` tags.
 2. `test_schema_attribute_validation`: Tests data coercion and default values.
 3. `test_excel_to_sfc_pfl_24hr_synthetic`: 24-hour met conversion without NaNs.
@@ -369,6 +370,31 @@ pytest tests/test_core.py -v
 11. `test_aermod_runner_plotfile_parsing_to_csv_and_geojson`: Parses `.plt` to CSV and GeoJSON polygon rings.
 12. `test_run_multi_pollutant_pipeline_batch_directory_structure`: Tests multi-pollutant folder and deck creation.
 13. `test_run_aermod_pipeline_graceful_missing_binary`: Ensures clean error reporting if `aermod.exe` is absent.
+14. `test_dockwidget_import_with_stubbed_qgis`: Validates UI import without PyQt5/QGIS dependencies.
+15. `test_emission_units_area_normalization`: Verifies area-based rate normalization $\text{g}/(\text{s}\cdot\text{m}^2)$ for LINE, AREAPOLY, and OPENPIT.
+16. `test_pollutant_specific_emission_rates`: Multi-pollutant specific rate field parsing and verification.
+17. `test_dem_fallback_to_flat_when_aermap_absent`: Flat terrain fallback logging when AERMAP is unconfigured.
+18. `test_false_success_prevention`: Ensures failed binary runs never return `ok: True`.
+19. `test_no_invented_sources_and_sample_rows_not_reimported`: Guards against phantom dummy stacks or sample rows.
+20. `test_vector_wind_direction_interpolation`: Circular vector decomposition for wind direction gaps across north ($350^\circ \leftrightarrow 10^\circ$).
+21. `test_error_parser_does_not_flag_w481_as_fatal`: Distinguishes benign regulatory warnings from fatal errors.
+22. `test_cloud_cover_oktas_to_tenths`: Explicit cloud cover unit scaling between oktas and tenths.
+23. `test_dayfirst_date_parsing`: Ambiguous day-first date format handling.
+24. `test_pipeline_does_not_delete_user_files`: Verifies user files are never wiped during pipeline setup.
+25. `test_iso_date_parsing_january_not_february`: Ensures ISO dates `YYYY-MM-DD` never have day/month swapped.
+26. `test_blank_and_negative_emission_rates_fail_pre_run`: Strict validation of blank and negative rates.
+27. `test_geographic_crs_blocked_epsg4269_and_crs84`: Blocks non-projected geographic coordinate systems.
+28. `test_source_named_e101_not_flagged_as_fatal_error`: Regex precision guarding against false error codes.
+29. `test_excel_import_warns_on_blank_source_id`: Enforces non-blank source IDs and strict mode handling.
+30. `test_sfc_start_year_detection_from_full_path`: Year detection from full file paths.
+31. `test_roundtrip_all_geometries_and_attributes`: Multi-vertex bent road and polygon pit Excel round-trip fidelity.
+32. `test_real_aermod_output_parser_success_and_failure`: Detection of real AERMOD completion, met error `MX E450`, and aborted runs.
+33. `test_epa_benchmark_test_case_verification`: EPA benchmark plotfile parsing to CSV and GeoJSON contours.
+34. `test_unreadable_values_raise_error`: Blocks unit strings (`'35 m'`, `'150 C'`, `'18 m/s'`) with clear error messages.
+35. `test_feet_crs_blocked_epsg2263`: Rejects non-metric coordinate systems in feet (e.g. `EPSG:2263`).
+36. `test_iso_and_dot_date_formats`: Handles `YYYY.MM.DD` and `YYYYMMDD` date formats without month/day swap.
+37. `test_exact_file_cleanup_preserves_user_files`: Exact target file cleanup protecting `results_baseline_aaq.csv` and `contours_dem_5m.geojson`.
+38. `test_pre_run_check_validates_all_pollutants`: Validates all selected pollutants across the entire source inventory.
 
 ---
 

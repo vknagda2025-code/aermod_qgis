@@ -34,7 +34,7 @@ aermod_qgis/
 ├── bin/
 │   └── README.md               # Instructions to place official EPA aermod.exe and aermap.exe here
 ├── tests/
-│   └── test_core.py            # Pytest unit tests for all core modules (13 tests)
+│   └── test_core.py            # Pytest unit tests for all core modules (38 tests)
 ├── MANUAL.md                   # Complete Installation & User Manual
 ├── requirements.txt            # pyaermod, pandas, openpyxl, numpy, matplotlib, pyproj, pytest
 └── README.md                   # Windows 11 installation and user guide

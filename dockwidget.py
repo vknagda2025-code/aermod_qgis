@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
-    from qgis.PyQt.QtCore import Qt
+    from qgis.PyQt.QtCore import Qt, QThread, pyqtSignal
     from qgis.PyQt.QtGui import QColor, QFont
     from qgis.PyQt.QtWidgets import (
         QCheckBox,
@@ -47,7 +47,7 @@ try:
     HAS_GUI = True
 except ImportError:
     try:
-        from PyQt5.QtCore import Qt
+        from PyQt5.QtCore import Qt, QThread, pyqtSignal
         from PyQt5.QtGui import QColor, QFont
         from PyQt5.QtWidgets import (
             QCheckBox,
@@ -75,10 +75,36 @@ except ImportError:
         class QDockWidget:  # type: ignore
             def __init__(self, *args, **kwargs):
                 pass
+        class QThread:  # type: ignore
+            def __init__(self, *args, **kwargs): pass
+            def start(self): pass
+        def pyqtSignal(*args, **kwargs):  # type: ignore
+            class _DummySignal:
+                def connect(self, *a, **k): pass
+                def emit(self, *a, **k): pass
+            return _DummySignal()
 
 from .core.met_converter import excel_to_sfc_pfl
 from .core.aermod_runner import run_aermod_pipeline
 from .source_layers import create_or_activate_source_layer, export_qgis_layers_to_dict
+
+
+class AermodExecutionThread(QThread):
+    """Background worker thread to run AERMOD execution without freezing the QGIS GUI."""
+    finished_signal = pyqtSignal(dict)
+    error_signal = pyqtSignal(str)
+
+    def __init__(self, run_kwargs: Dict[str, Any]):
+        super().__init__()
+        self.run_kwargs = run_kwargs
+
+    def run(self):
+        try:
+            from .core.aermod_runner import run_aermod_pipeline
+            res = run_aermod_pipeline(**self.run_kwargs)
+            self.finished_signal.emit(res)
+        except Exception as exc:
+            self.error_signal.emit(str(exc))
 
 
 class AermodDockWidget(QDockWidget):
@@ -146,6 +172,11 @@ class AermodDockWidget(QDockWidget):
         self.combo_cloud_unit.setToolTip("Select the unit system for cloud cover. Auto-detect parses column header names.")
         form_layout.addRow("Cloud Cover Units:", self.combo_cloud_unit)
 
+        self.combo_hour_conv = QComboBox()
+        self.combo_hour_conv.addItems(["End of Hour (01:00 = Hour 1, standard)", "Start of Hour (00:00 = Hour 1)"])
+        self.combo_hour_conv.setToolTip("Timestamp convention: standard meteorological monitoring stamps ending hour (01:00 represents 00:00-01:00).")
+        form_layout.addRow("Hour Convention:", self.combo_hour_conv)
+
         self.fw_met_out = QgsFileWidget()
         self.fw_met_out.setStorageMode(QgsFileWidget.GetDirectory)
         default_met_out = str(Path.home() / "aermod_projects" / "met")
@@ -153,6 +184,15 @@ class AermodDockWidget(QDockWidget):
         form_layout.addRow("Output Folder:", self.fw_met_out)
 
         layout.addWidget(grp_input)
+
+        lbl_disclaimer = QLabel(
+            "<span style='color: #b25900; font-size: 11px;'>"
+            "<b>Note:</b> Built-in met converter generates screening estimates (fixed sensible heat flux, "
+            "neutral boundary layer guesses). For regulatory compliance and official EC submissions, "
+            "use official US EPA AERMET preprocessor output.</span>"
+        )
+        lbl_disclaimer.setWordWrap(True)
+        layout.addWidget(lbl_disclaimer)
 
         h_btn_layout = QHBoxLayout()
         self.btn_validate_met = QPushButton("Audit / Validate Excel")
@@ -179,6 +219,10 @@ class AermodDockWidget(QDockWidget):
         mapping = {0: "auto", 1: "tenths", 2: "oktas", 3: "percent"}
         return mapping.get(idx, "auto")
 
+    def _get_selected_hour_convention(self) -> str:
+        idx = self.combo_hour_conv.currentIndex()
+        return "start_of_hour" if idx == 1 else "end_of_hour"
+
     def _on_validate_met_clicked(self):
         """Run standalone QA/QC audit on meteorological Excel file and display findings."""
         from .core.met_converter import validate_met_excel
@@ -188,10 +232,11 @@ class AermodDockWidget(QDockWidget):
             return
 
         c_unit = self._get_selected_cloud_unit()
+        h_conv = self._get_selected_hour_convention()
         self.txt_met_log.clear()
-        self.txt_met_log.append(f"Running Meteorological QA/QC Audit: {Path(xlsx_path).name} (Cloud Units: {c_unit})...\n")
+        self.txt_met_log.append(f"Running Meteorological QA/QC Audit: {Path(xlsx_path).name} (Cloud Units: {c_unit}, Hour Convention: {h_conv})...\n")
         try:
-            report = validate_met_excel(xlsx_path, cloud_unit=c_unit)
+            report = validate_met_excel(xlsx_path, cloud_unit=c_unit, hour_convention=h_conv)
             self.txt_met_log.append(report.summary_text())
 
             if not report.is_valid:
@@ -225,6 +270,7 @@ class AermodDockWidget(QDockWidget):
         lat = self.spin_lat.value()
         lon = self.spin_lon.value()
         c_unit = self._get_selected_cloud_unit()
+        h_conv = self._get_selected_hour_convention()
 
         if not xlsx_path or not os.path.isfile(xlsx_path):
             QMessageBox.warning(self, "Invalid Input", "Please select a valid meteorological Excel file (.xlsx).")
@@ -235,7 +281,7 @@ class AermodDockWidget(QDockWidget):
 
         self.txt_met_log.clear()
         try:
-            self.txt_met_log.append(f"Starting met conversion: {Path(xlsx_path).name} (Cloud Units: {c_unit})...")
+            self.txt_met_log.append(f"Starting met conversion: {Path(xlsx_path).name} (Cloud Units: {c_unit}, Hour Convention: {h_conv})...")
             result = excel_to_sfc_pfl(
                 xlsx_path=xlsx_path,
                 out_dir=out_folder,
@@ -243,6 +289,7 @@ class AermodDockWidget(QDockWidget):
                 lon=lon,
                 site_name="SITE",
                 cloud_unit=c_unit,
+                hour_convention=h_conv,
             )
             sfc_file = result[0]
             pfl_file = result[1]
@@ -376,16 +423,16 @@ class AermodDockWidget(QDockWidget):
         if not file_path:
             return
         try:
-            sources_dict = import_sources_from_excel(file_path)
+            sources_dict = import_sources_from_excel(file_path, strict=True)
 
             reply = QMessageBox.question(
                 self,
                 "Replace Existing Features?",
                 "Do you want to overwrite / replace existing source features in the QGIS layers?\n\n"
-                "• Click 'Yes' to overwrite existing sources (recommended for bulk editing).\n"
+                "• Click 'Yes' to overwrite existing sources (all layers will be updated inside an edit session).\n"
                 "• Click 'No' to append newly imported features alongside existing ones.",
                 QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
-                QMessageBox.Yes,
+                QMessageBox.No,
             )
             if reply == QMessageBox.Cancel:
                 return
@@ -531,18 +578,36 @@ class AermodDockWidget(QDockWidget):
         except Exception:
             sources_dict = {}
 
-        is_valid, errors, warnings = validate_aermod_pre_run(
-            sources_data=sources_dict,
-            sfc_path=sfc_path if os.path.isfile(sfc_path) else None,
-            pfl_path=pfl_path if os.path.isfile(pfl_path) else None,
-            pollutant=selected_pols[0],
-            avg_time=avg_time,
-        )
+        all_valid = True
+        errors: List[str] = []
+        warnings: List[str] = []
+
+        # Validate across ALL selected pollutants
+        for pol in selected_pols:
+            is_v, errs, warns = validate_aermod_pre_run(
+                sources_data=sources_dict,
+                sfc_path=sfc_path if os.path.isfile(sfc_path) else None,
+                pfl_path=pfl_path if os.path.isfile(pfl_path) else None,
+                pollutant=pol,
+                avg_time=avg_time,
+            )
+            if not is_v:
+                all_valid = False
+            for e in errs:
+                prefix = f"[{pol}] " if len(selected_pols) > 1 else ""
+                msg = f"{prefix}{e}"
+                if msg not in errors:
+                    errors.append(msg)
+            for w in warns:
+                prefix = f"[{pol}] " if len(selected_pols) > 1 else ""
+                msg = f"{prefix}{w}"
+                if msg not in warnings:
+                    warnings.append(msg)
 
         for w in warnings:
             self.txt_run_log.append(f"[WARNING] {w}")
 
-        if not is_valid:
+        if not all_valid:
             self.txt_run_log.append("\n❌ PRE-RUN VALIDATION FAILED:")
             for err in errors:
                 self.txt_run_log.append(f"  • {err}")
@@ -605,89 +670,112 @@ class AermodDockWidget(QDockWidget):
             self.txt_run_log.append(f"Failed to export source layers: {exc}")
             sources_dict = {}
 
-        # 2. Invoke core runner (supports multi-chem and source grouping)
-        try:
-            self.txt_run_log.append("Executing AERMOD pipeline...\n")
-            result = run_aermod_pipeline(
-                sources_geojson_dict=sources_dict,
-                sfc_path=sfc_path,
-                pfl_path=pfl_path,
-                dem_path=dem_path,
-                output_dir=out_dir,
-                bin_dir=bin_dir,
-                pollutant=selected_pollutants,
-                avg_time=avg_time,
-                grid_spacing=grid_spacing,
-                grid_radius=grid_radius,
+        # 2. Invoke core runner in background worker thread to prevent freezing QGIS
+        run_kwargs = {
+            "sources_geojson_dict": sources_dict,
+            "sfc_path": sfc_path,
+            "pfl_path": pfl_path,
+            "dem_path": dem_path,
+            "output_dir": out_dir,
+            "bin_dir": bin_dir,
+            "pollutant": selected_pollutants,
+            "avg_time": avg_time,
+            "grid_spacing": grid_spacing,
+            "grid_radius": grid_radius,
+            "timeout_seconds": 3600,
+        }
+
+        self.btn_run_aermod.setEnabled(False)
+        self.btn_run_aermod.setText("Running AERMOD...")
+        self.txt_run_log.append("Executing AERMOD pipeline in background worker...\n")
+
+        if HAS_GUI and hasattr(QThread, "start"):
+            self._worker = AermodExecutionThread(run_kwargs)
+            self._worker.finished_signal.connect(
+                lambda res: self._handle_pipeline_result(res, selected_pollutants, avg_time)
             )
+            self._worker.error_signal.connect(self._handle_pipeline_error)
+            self._worker.start()
+        else:
+            try:
+                res = run_aermod_pipeline(**run_kwargs)
+                self._handle_pipeline_result(res, selected_pollutants, avg_time)
+            except Exception as exc:
+                self._handle_pipeline_error(str(exc))
 
-            # Check if multi-pollutant batch or single
-            if "runs" in result:
-                # Multi-pollutant batch result
-                for pol, p_res in result["runs"].items():
-                    self.txt_run_log.append(f"\n--- Pollutant: {pol} ---")
-                    for warn in p_res.get("warnings", []):
-                        self.txt_run_log.append(f"  [WARNING] {warn}")
-                    if p_res.get("ok"):
-                        self.txt_run_log.append(f"  Status: SUCCESS")
-                        # Load contours for each source group
-                        for grp, grp_info in p_res.get("group_results", {}).items():
-                            cpath = grp_info.get("contours_path")
-                            if cpath and os.path.isfile(cpath):
-                                self._load_contours_layer(cpath, pol, avg_time, grp)
-                    else:
-                        self.txt_run_log.append(f"  Status: FAILED")
-                        for err in p_res.get("errors", []):
-                            self.txt_run_log.append(f"  [ERROR] {err}")
+    def _handle_pipeline_error(self, err_msg: str):
+        self.btn_run_aermod.setEnabled(True)
+        self.btn_run_aermod.setText("Run AERMOD Dispersion Simulation")
+        self.txt_run_log.append(f"\n❌ Execution Error: {err_msg}")
+        QMessageBox.critical(self, "Pipeline Error", f"AERMOD pipeline failed:\n{err_msg}")
 
-                if result.get("ok"):
-                    QMessageBox.information(
-                        self,
-                        "Multi-Pollutant Simulation Complete",
-                        f"All {len(selected_pollutants)} pollutant runs completed successfully!\n"
-                        f"Per-group dispersion contours loaded onto the QGIS canvas.",
-                    )
+    def _handle_pipeline_result(self, result: Dict[str, Any], selected_pollutants: List[str], avg_time: str):
+        self.btn_run_aermod.setEnabled(True)
+        self.btn_run_aermod.setText("Run AERMOD Dispersion Simulation")
+
+        # Check if multi-pollutant batch or single
+        if "runs" in result:
+            # Multi-pollutant batch result
+            for pol, p_res in result["runs"].items():
+                self.txt_run_log.append(f"\n--- Pollutant: {pol} ---")
+                for warn in p_res.get("warnings", []):
+                    self.txt_run_log.append(f"  [WARNING] {warn}")
+                if p_res.get("ok"):
+                    self.txt_run_log.append(f"  Status: SUCCESS")
+                    # Load contours for each source group
+                    for grp, grp_info in p_res.get("group_results", {}).items():
+                        cpath = grp_info.get("contours_path")
+                        if cpath and os.path.isfile(cpath):
+                            self._load_contours_layer(cpath, pol, avg_time, grp)
                 else:
-                    QMessageBox.warning(
-                        self,
-                        "Multi-Pollutant Notice",
-                        "One or more pollutant runs encountered errors. See the log panel for readable error messages.",
-                    )
+                    self.txt_run_log.append(f"  Status: FAILED")
+                    for err in p_res.get("errors", []):
+                        self.txt_run_log.append(f"  [ERROR] {err}")
 
-            else:
-                # Single pollutant run result
-                for warn in result.get("warnings", []):
-                    self.txt_run_log.append(f"[WARNING] {warn}")
-
-                if not result.get("ok"):
-                    self.txt_run_log.append("\n=== Simulation Incomplete / Errors Occurred ===")
-                    for err in result.get("errors", []):
-                        self.txt_run_log.append(f"[ERROR] {err}")
-                    QMessageBox.warning(
-                        self,
-                        "AERMOD Execution Notice",
-                        "AERMOD did not complete successfully. See log panel for readable error lines.",
-                    )
-                    return
-
-                self.txt_run_log.append("\n=== Simulation Finished Successfully! ===")
-                # Load contours for all source groups
-                for grp, grp_info in result.get("group_results", {}).items():
-                    cpath = grp_info.get("contours_path")
-                    if cpath and os.path.isfile(cpath):
-                        self._load_contours_layer(cpath, selected_pollutants[0], avg_time, grp)
-
+            if result.get("ok"):
                 QMessageBox.information(
                     self,
-                    "Simulation Complete",
-                    f"AERMOD run completed successfully!\n"
-                    f"Results saved to:\n{result['csv_path']}\n"
-                    f"Per-group dispersion contours loaded onto QGIS canvas.",
+                    "Multi-Pollutant Simulation Complete",
+                    f"All {len(selected_pollutants)} pollutant runs completed successfully!\n"
+                    f"Per-group dispersion contours loaded onto the QGIS canvas.",
+                )
+            else:
+                QMessageBox.warning(
+                    self,
+                    "Multi-Pollutant Notice",
+                    "One or more pollutant runs encountered errors. See the log panel for readable error messages.",
                 )
 
-        except Exception as exc:
-            self.txt_run_log.append(f"\nFATAL PIPELINE ERROR: {exc}")
-            QMessageBox.critical(self, "Pipeline Error", str(exc))
+        else:
+            # Single pollutant run result
+            for warn in result.get("warnings", []):
+                self.txt_run_log.append(f"[WARNING] {warn}")
+
+            if not result.get("ok"):
+                self.txt_run_log.append("\n=== Simulation Incomplete / Errors Occurred ===")
+                for err in result.get("errors", []):
+                    self.txt_run_log.append(f"[ERROR] {err}")
+                QMessageBox.warning(
+                    self,
+                    "AERMOD Execution Notice",
+                    "AERMOD did not complete successfully. See log panel for readable error lines.",
+                )
+                return
+
+            self.txt_run_log.append("\n=== Simulation Finished Successfully! ===")
+            # Load contours for all source groups
+            for grp, grp_info in result.get("group_results", {}).items():
+                cpath = grp_info.get("contours_path")
+                if cpath and os.path.isfile(cpath):
+                    self._load_contours_layer(cpath, selected_pollutants[0], avg_time, grp)
+
+            QMessageBox.information(
+                self,
+                "Simulation Complete",
+                f"AERMOD run completed successfully!\n"
+                f"Results saved to:\n{result['csv_path']}\n"
+                f"Per-group dispersion contours loaded onto QGIS canvas.",
+            )
 
     def _load_contours_layer(self, geojson_path: str, pollutant: str, avg_time: str, group: str = "ALL"):
         """Load and style dispersion contour polygons with a graduated color ramp."""

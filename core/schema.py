@@ -198,8 +198,11 @@ def validate_attributes(source_type: str, raw_attrs: Dict[str, Any], prefix_id: 
                     val = str(raw_val).strip()
                 else:
                     val = f.data_type(raw_val)
-            except (ValueError, TypeError):
-                val = f.default
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    f"Invalid {f.data_type.__name__} value '{raw_val}' for field '{f.name}' in {source_type} source. "
+                    f"Please provide numeric values without unit strings or suffixes (e.g., enter 35 instead of '35 m', or Kelvin instead of '150 C')."
+                ) from exc
         cleaned[f.name] = val
 
     return cleaned

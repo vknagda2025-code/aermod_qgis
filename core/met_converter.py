@@ -252,10 +252,10 @@ def validate_and_clean_met_dataframe(
 
         try:
             raw_str = str(raw_val).strip()
-            # If text starts with 4-digit year (e.g. 2025-01-02 or 2025/01/02),
+            # If text starts with 4-digit year (e.g. 2025-01-02, 2025/01/02, 2025.01.02, 20250102),
             # force dayfirst=False so Jan 2 is not read as Feb 1
             effective_dayfirst = dayfirst
-            if re.match(r"^\d{4}[-/]", raw_str):
+            if re.match(r"^\d{4}[-/. ]", raw_str) or re.match(r"^\d{8}\b", raw_str):
                 effective_dayfirst = False
 
             if date_format:
@@ -653,6 +653,7 @@ def validate_met_excel(
     dayfirst: bool = True,
     date_format: Optional[str] = None,
     cloud_unit: str = "auto",
+    hour_convention: str = "end_of_hour",
 ) -> MetQAQCReport:
     """Run standalone QA/QC audit on a meteorological Excel file without generating files.
 
@@ -736,6 +737,7 @@ def excel_to_sfc_pfl(
     dayfirst: bool = True,
     date_format: Optional[str] = None,
     cloud_unit: str = "auto",
+    hour_convention: str = "end_of_hour",
 ) -> Tuple[Path, Path]:
     """Convert an Excel meteorological file to AERMOD .sfc and .pfl files with QA/QC validation.
 
@@ -841,8 +843,12 @@ def excel_to_sfc_pfl(
     hour_col = _resolve_column(df.columns.tolist(), "hour")
     if hour_col and df[hour_col].min() >= 1 and df[hour_col].max() <= 24:
         hours = df[hour_col].astype(int).to_numpy()
-    else:
+    elif str(hour_convention).strip().lower() in ("start_of_hour", "start", "0_indexed"):
+        # 00:00 = Hour 1, 23:00 = Hour 24
         hours = raw_hours + 1
+    else:
+        # Default: "end_of_hour" (01:00 = Hour 1, ..., 23:00 = Hour 23, 00:00 = Hour 24)
+        hours = np.where(raw_hours == 0, 24, raw_hours)
 
     # 2. Temperature in Celsius and Kelvin
     t_c = clean_df["_clean_temp"].to_numpy(dtype=float)
@@ -917,7 +923,7 @@ def excel_to_sfc_pfl(
     sfc_header = (
         f"  {abs(lat):6.3f}{lat_card}  {abs(lon):6.3f}{lon_card}  "
         f"UA_ID:  {clean_site}  SF_ID:  {clean_site}  OS_ID:  {clean_site}  "
-        f"VERSION:  23132\n"
+        f"VERSION:  23132  SCREENING_DIAGNOSTIC\n"
     )
 
     sfc_lines = [sfc_header]

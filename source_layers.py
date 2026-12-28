@@ -185,6 +185,8 @@ def export_qgis_layers_to_dict(project: Optional[Any] = None) -> Dict[str, Any]:
             elif stype == "LINE":
                 polyline = geom.asPolyline()
                 if polyline:
+                    verts = [(float(p.x()), float(p.y())) for p in polyline]
+                    attrs["vertices"] = verts
                     attrs["x_start"] = float(polyline[0].x())
                     attrs["y_start"] = float(polyline[0].y())
                     attrs["x_end"] = float(polyline[-1].x())
@@ -208,6 +210,10 @@ def export_qgis_layers_to_dict(project: Optional[Any] = None) -> Dict[str, Any]:
                     polygon = geom.asPolygon()
                     if polygon and polygon[0]:
                         ring = polygon[0]
+                        verts = [(float(p.x()), float(p.y())) for p in ring]
+                        if len(verts) > 3 and verts[0] == verts[-1]:
+                            verts = verts[:-1]
+                        attrs["vertices"] = verts
                         xs = [float(p.x()) for p in ring]
                         ys = [float(p.y()) for p in ring]
                         min_x, max_x = min(xs), max(xs)
@@ -252,78 +258,115 @@ def import_sources_to_qgis_layers(
     if not HAS_QGIS:
         raise RuntimeError("QGIS libraries (qgis.core) are not available in this environment.")
 
-    from qgis.core import QgsPointXY
+    from qgis.core import QgsPointXY, QgsCoordinateReferenceSystem, QgsCoordinateTransform
 
     proj = project or QgsProject.instance()
     counts: Dict[str, int] = {}
 
+    wb_crs_str = str(sources_dict.get("crs", "")).strip()
+    wb_crs = QgsCoordinateReferenceSystem(wb_crs_str) if wb_crs_str else None
+
     for stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT"):
         items = sources_dict.get(stype, [])
-        if not items:
+        layer_name = LAYER_NAMES[stype]
+        matching_layers = proj.mapLayersByName(layer_name)
+        layer = matching_layers[0] if matching_layers else None
+
+        if not items and not clear_existing:
             continue
 
-        layer = create_or_activate_source_layer(stype, project=proj, iface=None)
+        if not layer:
+            if not items:
+                continue
+            layer = create_or_activate_source_layer(stype, project=proj, iface=None)
+
         if not layer:
             continue
 
-        if clear_existing:
-            # Delete existing features
-            fids = [f.id() for f in layer.getFeatures()]
-            if fids:
-                layer.dataProvider().deleteFeatures(fids)
+        # Set up CRS transform if workbook CRS differs from layer CRS
+        transform = None
+        if wb_crs and wb_crs.isValid() and layer.crs().isValid() and wb_crs != layer.crs():
+            transform = QgsCoordinateTransform(wb_crs, layer.crs(), proj)
 
-        new_features = []
-        for item in items:
-            feat = QgsFeature(layer.fields())
-            for field in layer.fields():
-                fname = field.name()
-                if fname in item:
-                    feat.setAttribute(fname, item[fname])
+        # Transactional edit session with undo support and rollback safety
+        layer.startEditing()
+        try:
+            if clear_existing:
+                fids = [f.id() for f in layer.getFeatures()]
+                for fid in fids:
+                    layer.deleteFeature(fid)
 
-            geom = None
-            if stype == "POINT":
-                x = float(item.get("x", 0.0))
-                y = float(item.get("y", 0.0))
-                geom = QgsGeometry.fromPointXY(QgsPointXY(x, y))
+            new_features = []
+            for item in items:
+                feat = QgsFeature(layer.fields())
+                for field in layer.fields():
+                    fname = field.name()
+                    if fname in item:
+                        feat.setAttribute(fname, item[fname])
 
-            elif stype == "LINE":
-                xs = float(item.get("x_start", 0.0))
-                ys = float(item.get("y_start", 0.0))
-                xe = float(item.get("x_end", 100.0))
-                ye = float(item.get("y_end", 100.0))
-                geom = QgsGeometry.fromPolylineXY([QgsPointXY(xs, ys), QgsPointXY(xe, ye)])
+                geom = None
+                if stype == "POINT":
+                    x = float(item.get("x", 0.0))
+                    y = float(item.get("y", 0.0))
+                    geom = QgsGeometry.fromPointXY(QgsPointXY(x, y))
 
-            elif stype == "AREAPOLY":
-                verts = item.get("vertices", [])
-                if verts:
-                    pts = [QgsPointXY(float(p[0]), float(p[1])) for p in verts]
-                    if pts[0] != pts[-1]:
-                        pts.append(pts[0])
-                    geom = QgsGeometry.fromPolygonXY([pts])
+                elif stype == "LINE":
+                    verts = item.get("vertices", [])
+                    if verts and len(verts) >= 2:
+                        pts = [QgsPointXY(float(p[0]), float(p[1])) for p in verts]
+                        geom = QgsGeometry.fromPolylineXY(pts)
+                    else:
+                        xs = float(item.get("x_start", 0.0))
+                        ys = float(item.get("y_start", 0.0))
+                        xe = float(item.get("x_end", 100.0))
+                        ye = float(item.get("y_end", 100.0))
+                        geom = QgsGeometry.fromPolylineXY([QgsPointXY(xs, ys), QgsPointXY(xe, ye)])
 
-            elif stype == "OPENPIT":
-                x = float(item.get("x", 0.0))
-                y = float(item.get("y", 0.0))
-                x_dim = float(item.get("x_dimension", 100.0))
-                y_dim = float(item.get("y_dimension", 100.0))
-                hx = x_dim / 2.0
-                hy = y_dim / 2.0
-                pts = [
-                    QgsPointXY(x - hx, y - hy),
-                    QgsPointXY(x + hx, y - hy),
-                    QgsPointXY(x + hx, y + hy),
-                    QgsPointXY(x - hx, y + hy),
-                    QgsPointXY(x - hx, y - hy),
-                ]
-                geom = QgsGeometry.fromPolygonXY([pts])
+                elif stype == "AREAPOLY":
+                    verts = item.get("vertices", [])
+                    if verts:
+                        pts = [QgsPointXY(float(p[0]), float(p[1])) for p in verts]
+                        if pts[0] != pts[-1]:
+                            pts.append(pts[0])
+                        geom = QgsGeometry.fromPolygonXY([pts])
 
-            if geom and not geom.isEmpty():
-                feat.setGeometry(geom)
-                new_features.append(feat)
+                elif stype == "OPENPIT":
+                    verts = item.get("vertices", [])
+                    if verts and len(verts) >= 3:
+                        pts = [QgsPointXY(float(p[0]), float(p[1])) for p in verts]
+                        if pts[0] != pts[-1]:
+                            pts.append(pts[0])
+                        geom = QgsGeometry.fromPolygonXY([pts])
+                    else:
+                        x = float(item.get("x", 0.0))
+                        y = float(item.get("y", 0.0))
+                        x_dim = float(item.get("x_dimension", 100.0))
+                        y_dim = float(item.get("y_dimension", 100.0))
+                        hx = x_dim / 2.0
+                        hy = y_dim / 2.0
+                        pts = [
+                            QgsPointXY(x - hx, y - hy),
+                            QgsPointXY(x + hx, y - hy),
+                            QgsPointXY(x + hx, y + hy),
+                            QgsPointXY(x - hx, y + hy),
+                            QgsPointXY(x - hx, y - hy),
+                        ]
+                        geom = QgsGeometry.fromPolygonXY([pts])
 
-        if new_features:
-            layer.dataProvider().addFeatures(new_features)
+                if geom and not geom.isEmpty():
+                    if transform:
+                        geom.transform(transform)
+                    feat.setGeometry(geom)
+                    new_features.append(feat)
+
+            if new_features:
+                layer.addFeatures(new_features)
+
+            layer.commitChanges()
             layer.updateExtents()
             counts[stype] = len(new_features)
+        except Exception as exc:
+            layer.rollBack()
+            raise exc
 
     return counts
