@@ -1,43 +1,28 @@
 # US EPA Regulatory Binaries Directory
 
-This directory is designated for the official US EPA compiled executable binaries:
-- `aermod.exe`: US EPA AERMOD Dispersion Model executable (e.g., version 23132, 24142, or later)
-- `aermap.exe`: US EPA AERMAP Terrain Preprocessor executable
+Place the official US EPA compiled executable binaries in this folder (or select another folder directly in **Tab 3 → EPA Bin Folder**):
 
----
+- **`aermod.exe`**: US EPA AERMOD Dispersion Model executable (current SCRAM release: `26135`)
+- **`aermet.exe`**: US EPA AERMET Meteorological Preprocessor executable (current SCRAM release: `26135`; recommended to match `aermod.exe`)
+- **`aermap.exe`**: US EPA AERMAP Terrain Preprocessor executable (required for `ELEVATED` terrain mode)
 
-## 1. Where to Obtain the Official Binaries
+This plugin does **not** bundle or download EPA binaries, and it never searches `PATH` silently.
 
-The official EPA binaries for Windows are freely provided by the US EPA Support Center for Regulatory Atmospheric Modeling (SCRAM):
+## Official Download Pages (EPA SCRAM)
 
-1. **AERMOD Model Executable**:
-   - Official EPA SCRAM Download Page:
-     [EPA AERMOD Preferred and Recommended Models](https://www.epa.gov/scram/air-quality-dispersion-modeling-preferred-and-recommended-models#aermod)
-   - Download the **AERMOD Executable (Windows)** zip archive.
-   - Extract the archive and copy `aermod.exe` into this `bin/` folder.
+- **AERMOD**: https://www.epa.gov/scram/air-quality-dispersion-modeling-preferred-and-recommended-models
+- **AERMET**: https://gaftp.epa.gov/Air/aqmg/SCRAM/models/met/aermet/aermet_userguide.pdf (and AERMET executable download on EPA SCRAM)
+- **AERMAP / MMIF / AERSURFACE**: https://www.epa.gov/scram/air-quality-dispersion-modeling-related-model-support-programs
 
-2. **AERMAP Terrain Preprocessor Executable (Optional for Terrain)**:
-   - Official EPA SCRAM Download Page:
-     [EPA Related Models - AERMAP](https://www.epa.gov/scram/air-quality-dispersion-modeling-related-model-support-programs#aermap)
-   - Download the **AERMAP Executable (Windows)** zip archive.
-   - Extract the archive and copy `aermap.exe` into this `bin/` folder.
+## Expected Layout
 
----
-
-## 2. Directory Layout
-
-Once downloaded, your `bin/` directory should look like this:
-
-```
+```text
 aermod_qgis/
 └── bin/
     ├── README.md
-    ├── aermod.exe        # Required for AERMOD dispersion execution
-    └── aermap.exe        # Optional for DEM processing
+    ├── aermod.exe    # Required for dispersion runs
+    ├── aermet.exe    # Required for Tab 1 Route B (running AERMET)
+    └── aermap.exe    # Required for Tab 3 ELEVATED terrain mode
 ```
 
----
-
-## 3. Custom Binary Location
-
-If your EPA executables are located in another directory (for example, `C:\EPA\AERMOD\`), you can select that folder directly in **Tab 3 (DEM & Run)** of the AERMOD EIA Helper plugin in QGIS under **EPA Bin Folder (bin/)**.
+Each run records the detected binary version and SHA-256 checksum inside `run_record.json` and emits a warning if the AERMET `.sfc` version differs from the `aermod.exe` version.
