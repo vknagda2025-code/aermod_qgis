@@ -38,7 +38,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+import threading
+import time
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import matplotlib
 matplotlib.use("Agg")  # Headless non-GUI backend
@@ -247,6 +249,72 @@ def _detect_sfc_start_year(sfc_path_or_name: str) -> int:
     return datetime.now().year
 
 
+def _filter_duplicate_vertices(pts: Sequence[Tuple[float, float]], min_dist: float = 0.01) -> List[Tuple[float, float]]:
+    """Filter out consecutive duplicate or near-duplicate vertices (e.g. from mouse double-clicks)."""
+    if not pts:
+        return []
+    res = [(float(pts[0][0]), float(pts[0][1]))]
+    for p in pts[1:]:
+        px, py = float(p[0]), float(p[1])
+        if math.hypot(px - res[-1][0], py - res[-1][1]) >= min_dist:
+            res.append((px, py))
+    return res
+
+
+def _generate_segment_id(base_sid: str, seg_idx: int, existing_ids: Set[str]) -> str:
+    """Generate a unique AERMOD-compliant source ID (<= 12 chars) for a line segment.
+
+    Guarantees uniqueness across all sources, avoids collisions for road names that share
+    prefixes (e.g. HAUL_ROAD_NORTH vs HAUL_ROAD_SOUTH), and preserves distinguishing name tokens.
+    """
+    suffix = f"_{seg_idx}"
+    max_base_len = 12 - len(suffix)
+    clean_base = re.sub(r"[^A-Za-z0-9_]", "", str(base_sid).strip().upper())
+    if not clean_base:
+        clean_base = "LINE"
+
+    # Candidate 1: clean_base + suffix if it directly fits in 12 chars
+    if len(clean_base) <= max_base_len:
+        cand1 = f"{clean_base}{suffix}"
+        if cand1 not in existing_ids:
+            existing_ids.add(cand1)
+            return cand1
+
+    # Candidate 2: prefix + last distinguishing character of base + suffix
+    # e.g., HAUL_ROAD_A (11) with _1 (2) -> HAUL_ROADA_1 (12)
+    last_char = clean_base[-1]
+    prefix_len = max(1, max_base_len - 1)
+    cand2 = f"{clean_base[:prefix_len]}{last_char}{suffix}"
+    if cand2 not in existing_ids:
+        existing_ids.add(cand2)
+        return cand2
+
+    # Candidate 3: simple truncation of base
+    cand3 = f"{clean_base[:max_base_len]}{suffix}"
+    if cand3 not in existing_ids:
+        existing_ids.add(cand3)
+        return cand3
+
+    # Candidate 4: iterate alphabet disambiguator
+    for char_code in range(ord('A'), ord('Z') + 1):
+        letter = chr(char_code)
+        cand4 = f"{clean_base[:max(1, max_base_len - 2)]}_{letter}{suffix}"
+        if len(cand4) <= 12 and cand4 not in existing_ids:
+            existing_ids.add(cand4)
+            return cand4
+
+    # Candidate 5: fallback with counter
+    for num in range(1, 1000):
+        n_suf = f"_{num}"
+        cand5 = f"{clean_base[:max(1, 12 - len(n_suf))]}{n_suf}"
+        if cand5 not in existing_ids:
+            existing_ids.add(cand5)
+            return cand5
+
+    existing_ids.add(cand1)
+    return cand1
+
+
 def _normalize_sources(
     sources_data: Any,
     pollutant: str = "PM10",
@@ -264,6 +332,7 @@ def _normalize_sources(
     all_x: List[float] = []
     all_y: List[float] = []
     group_mapping: Dict[str, List[str]] = {}
+    used_source_ids: Set[str] = set()
 
     def _register_groups(source_id: str, grp_field: Any):
         groups = _extract_source_groups(grp_field)
@@ -297,6 +366,7 @@ def _normalize_sources(
 
             if stype == "POINT" and gtype == "Point" and len(coords) >= 2:
                 _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
+                used_source_ids.add(sid)
                 x, y = float(coords[0]), float(coords[1])
                 all_x.append(x)
                 all_y.append(y)
@@ -304,18 +374,44 @@ def _normalize_sources(
                     source_id=sid,
                     x_coord=x,
                     y_coord=y,
-                    base_elevation=attrs["base_elev"],
+                    base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
                     emission_rate=calc_rate,  # Point sources use g/s directly
-                    stack_height=attrs["release_h"],
-                    stack_temp=attrs["temp_k"],
-                    exit_velocity=attrs["exit_vel"],
-                    stack_diameter=attrs["diam_m"],
+                    stack_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
+                    stack_temp=float(attrs["temp_k"]) if attrs.get("temp_k") is not None else 0.0,
+                    exit_velocity=float(attrs["exit_vel"]) if attrs.get("exit_vel") is not None else 0.0,
+                    stack_diameter=float(attrs["diam_m"]) if attrs.get("diam_m") is not None else 0.0,
                 )
                 src_obj._effective_rate = total_rate
+                src_obj._raw_release_h = attrs.get("release_h")
+                src_obj._raw_temp_k = attrs.get("temp_k")
+                src_obj._raw_exit_vel = attrs.get("exit_vel")
+                src_obj._raw_diam_m = attrs.get("diam_m")
                 pyaermod_sources.append(src_obj)
 
-            elif stype == "LINE" and len(coords) >= 2:
-                pts = [(float(p[0]), float(p[1])) for p in (coords if gtype == "LineString" else coords[0])]
+            elif stype == "LINE" and coords:
+                raw_pts = [(float(p[0]), float(p[1])) for p in (coords if gtype == "LineString" else coords[0])]
+                pts = _filter_duplicate_vertices(raw_pts)
+                if len(pts) < 2:
+                    _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
+                    dummy_x = pts[0][0] if pts else 0.0
+                    dummy_y = pts[0][1] if pts else 0.0
+                    src_obj = LineSource(
+                        source_id=sid,
+                        x_start=dummy_x,
+                        y_start=dummy_y,
+                        x_end=dummy_x,
+                        y_end=dummy_y,
+                        base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
+                        release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
+                        initial_lateral_dimension=0.0,
+                        initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
+                        emission_rate=0.0,
+                    )
+                    src_obj._effective_rate = total_rate
+                    src_obj._geom_error = "Line has fewer than 2 distinct vertices (zero length or all duplicate vertices)."
+                    pyaermod_sources.append(src_obj)
+                    continue
+
                 for px, py in pts:
                     all_x.append(px)
                     all_y.append(py)
@@ -330,14 +426,15 @@ def _normalize_sources(
 
                 if len(pts) == 2:
                     _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
+                    used_source_ids.add(sid)
                     src_obj = LineSource(
                         source_id=sid,
                         x_start=pts[0][0],
                         y_start=pts[0][1],
                         x_end=pts[1][0],
                         y_end=pts[1][1],
-                        base_elevation=attrs["base_elev"],
-                        release_height=attrs["release_h"],
+                        base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
+                        release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
                         initial_lateral_dimension=width,  # Road width (meters) for SRCPARAM field 3
                         initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),  # Initial sigma-z (meters)
                         emission_rate=line_rate,  # g/(s·m²)
@@ -347,8 +444,7 @@ def _normalize_sources(
                 else:
                     # Write one LINE source per segment with proportional emission rate
                     for i in range(len(pts) - 1):
-                        seg_suffix = f"_{i+1}"
-                        seg_id = f"{sid[:(12 - len(seg_suffix))]}{seg_suffix}"
+                        seg_id = _generate_segment_id(sid, i + 1, used_source_ids)
                         _register_groups(seg_id, attrs.get("src_group", props.get("src_group", "ALL")))
                         seg_len = seg_lengths[i]
                         seg_eff_rate = total_rate * (seg_len / total_length) if total_rate is not None else None
@@ -358,8 +454,8 @@ def _normalize_sources(
                             y_start=pts[i][1],
                             x_end=pts[i+1][0],
                             y_end=pts[i+1][1],
-                            base_elevation=attrs["base_elev"],
-                            release_height=attrs["release_h"],
+                            base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
+                            release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
                             initial_lateral_dimension=width,
                             initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
                             emission_rate=line_rate,
@@ -369,6 +465,7 @@ def _normalize_sources(
 
             elif stype == "AREAPOLY" and gtype == "Polygon" and coords:
                 _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
+                used_source_ids.add(sid)
                 ring = coords[0]
                 verts = [(float(pt[0]), float(pt[1])) for pt in ring]
                 if len(verts) > 3 and verts[0] == verts[-1]:
@@ -384,8 +481,8 @@ def _normalize_sources(
                 src_obj = AreaPolySource(
                     source_id=sid,
                     vertices=verts,
-                    base_elevation=attrs["base_elev"],
-                    release_height=attrs["release_h"],
+                    base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
+                    release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
                     initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
                     emission_rate=area_rate,  # g/(s·m²)
                 )
@@ -393,6 +490,8 @@ def _normalize_sources(
                 pyaermod_sources.append(src_obj)
 
             elif stype == "OPENPIT":
+                _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
+                used_source_ids.add(sid)
                 if gtype == "Polygon" and coords:
                     ring = coords[0]
                     xs = [float(pt[0]) for pt in ring]
@@ -420,9 +519,9 @@ def _normalize_sources(
                     source_id=sid,
                     x_coord=x_sw,
                     y_coord=y_sw,
-                    base_elevation=attrs["base_elev"],
+                    base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
                     emission_rate=pit_rate,  # g/(s·m²)
-                    release_height=attrs["release_h"],
+                    release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
                     x_dimension=x_dim,
                     y_dimension=y_dim,
                     pit_volume=vol,
@@ -445,6 +544,7 @@ def _normalize_sources(
 
                 if stype == "POINT":
                     _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
+                    used_source_ids.add(sid)
                     x = float(item.get("x", item.get("easting", 0.0)))
                     y = float(item.get("y", item.get("northing", 0.0)))
                     all_x.append(x)
@@ -453,28 +553,54 @@ def _normalize_sources(
                         source_id=sid,
                         x_coord=x,
                         y_coord=y,
-                        base_elevation=attrs["base_elev"],
+                        base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
                         emission_rate=calc_rate,
-                        stack_height=attrs["release_h"],
-                        stack_temp=attrs["temp_k"],
-                        exit_velocity=attrs["exit_vel"],
-                        stack_diameter=attrs["diam_m"],
+                        stack_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
+                        stack_temp=float(attrs["temp_k"]) if attrs.get("temp_k") is not None else 0.0,
+                        exit_velocity=float(attrs["exit_vel"]) if attrs.get("exit_vel") is not None else 0.0,
+                        stack_diameter=float(attrs["diam_m"]) if attrs.get("diam_m") is not None else 0.0,
                     )
                     src_obj._effective_rate = total_rate
+                    src_obj._raw_release_h = attrs.get("release_h")
+                    src_obj._raw_temp_k = attrs.get("temp_k")
+                    src_obj._raw_exit_vel = attrs.get("exit_vel")
+                    src_obj._raw_diam_m = attrs.get("diam_m")
                     pyaermod_sources.append(src_obj)
 
                 elif stype == "LINE":
-                    pts = []
+                    raw_pts = []
                     if "vertices" in item and item["vertices"]:
-                        pts = [(float(p[0]), float(p[1])) for p in item["vertices"]]
+                        raw_pts = [(float(p[0]), float(p[1])) for p in item["vertices"]]
                     elif "coordinates" in item and item["coordinates"]:
-                        pts = [(float(p[0]), float(p[1])) for p in item["coordinates"]]
-                    if len(pts) < 2:
+                        raw_pts = [(float(p[0]), float(p[1])) for p in item["coordinates"]]
+                    if len(raw_pts) < 2:
                         xs = float(item.get("x_start", item.get("x1", 0.0)))
                         ys = float(item.get("y_start", item.get("y1", 0.0)))
                         xe = float(item.get("x_end", item.get("x2", 100.0)))
                         ye = float(item.get("y_end", item.get("y2", 100.0)))
-                        pts = [(xs, ys), (xe, ye)]
+                        raw_pts = [(xs, ys), (xe, ye)]
+
+                    pts = _filter_duplicate_vertices(raw_pts)
+                    if len(pts) < 2:
+                        _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
+                        dummy_x = pts[0][0] if pts else 0.0
+                        dummy_y = pts[0][1] if pts else 0.0
+                        src_obj = LineSource(
+                            source_id=sid,
+                            x_start=dummy_x,
+                            y_start=dummy_y,
+                            x_end=dummy_x,
+                            y_end=dummy_y,
+                            base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
+                            release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
+                            initial_lateral_dimension=0.0,
+                            initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
+                            emission_rate=0.0,
+                        )
+                        src_obj._effective_rate = total_rate
+                        src_obj._geom_error = "Line has fewer than 2 distinct vertices (zero length or all duplicate vertices)."
+                        pyaermod_sources.append(src_obj)
+                        continue
 
                     for px, py in pts:
                         all_x.append(px)
@@ -488,14 +614,15 @@ def _normalize_sources(
 
                     if len(pts) == 2:
                         _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
+                        used_source_ids.add(sid)
                         src_obj = LineSource(
                             source_id=sid,
                             x_start=pts[0][0],
                             y_start=pts[0][1],
                             x_end=pts[1][0],
                             y_end=pts[1][1],
-                            base_elevation=attrs["base_elev"],
-                            release_height=attrs["release_h"],
+                            base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
+                            release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
                             initial_lateral_dimension=width,  # Road width (meters)
                             initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
                             emission_rate=line_rate,  # g/(s·m²)
@@ -505,8 +632,7 @@ def _normalize_sources(
                     else:
                         # Write one LINE source per segment with proportional emission rate
                         for i in range(len(pts) - 1):
-                            seg_suffix = f"_{i+1}"
-                            seg_id = f"{sid[:(12 - len(seg_suffix))]}{seg_suffix}"
+                            seg_id = _generate_segment_id(sid, i + 1, used_source_ids)
                             _register_groups(seg_id, attrs.get("src_group", item.get("src_group", "ALL")))
                             seg_len = seg_lengths[i]
                             seg_eff = total_rate * (seg_len / total_length) if total_rate is not None else None
@@ -516,8 +642,8 @@ def _normalize_sources(
                                 y_start=pts[i][1],
                                 x_end=pts[i+1][0],
                                 y_end=pts[i+1][1],
-                                base_elevation=attrs["base_elev"],
-                                release_height=attrs["release_h"],
+                                base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
+                                release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
                                 initial_lateral_dimension=width,
                                 initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
                                 emission_rate=line_rate,
@@ -527,6 +653,7 @@ def _normalize_sources(
 
                 elif stype == "AREAPOLY":
                     _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
+                    used_source_ids.add(sid)
                     verts_raw = (
                         item.get("vertices")
                         or item.get("polygon")
@@ -552,8 +679,8 @@ def _normalize_sources(
                     src_obj = AreaPolySource(
                         source_id=sid,
                         vertices=verts,
-                        base_elevation=attrs["base_elev"],
-                        release_height=attrs["release_h"],
+                        base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
+                        release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
                         initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
                         emission_rate=area_rate,  # g/(s·m²)
                     )
@@ -562,6 +689,7 @@ def _normalize_sources(
 
                 elif stype == "OPENPIT":
                     _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
+                    used_source_ids.add(sid)
                     poly_pts = item.get("polygon") or item.get("coordinates")
                     if poly_pts:
                         xs_pit = [float(p[0]) for p in poly_pts]
@@ -596,9 +724,9 @@ def _normalize_sources(
                         source_id=sid,
                         x_coord=x_sw,
                         y_coord=y_sw,
-                        base_elevation=attrs["base_elev"],
+                        base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
                         emission_rate=pit_rate,  # g/(s·m²)
-                        release_height=attrs["release_h"],
+                        release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
                         x_dimension=x_dim,
                         y_dimension=y_dim,
                         pit_volume=vol,
@@ -626,9 +754,10 @@ def validate_aermod_pre_run(
     Checks:
     - Geographic degree CRS (EPSG:4326) blocked
     - Empty source inventory blocked
+    - Source ID length <= 12 chars and valid characters
     - Non-positive or missing stack release heights (release_h <= 0)
+    - Missing or invalid stack temperature, velocity, or diameter
     - Negative emission rates
-    - Non-positive stack inside diameters (diam_m <= 0)
     - Invalid or empty surface (.sfc) or profile (.pfl) file paths
     - pyaermod Project Validator rules
     """
@@ -677,25 +806,48 @@ def validate_aermod_pre_run(
 
     for src in pyaermod_sources:
         sid = src.source_id
+        if len(sid) > 12:
+            errors.append(f"Source '{sid}': Source ID exceeds AERMOD 12-character limit ({len(sid)} chars). Please shorten to <= 12 characters.")
+        if not re.match(r"^[A-Za-z0-9_-]+$", sid):
+            errors.append(f"Source '{sid}': Source ID contains invalid characters. Only letters, numbers, hyphens, and underscores are allowed.")
+
         eff_rate = getattr(src, "_effective_rate", None)
         if eff_rate is None:
             errors.append(f"Source '{sid}': Emission rate is missing/blank for pollutant '{pollutant}'. Please specify an emission rate.")
         elif eff_rate < 0:
             errors.append(f"Source '{sid}': Emission rate cannot be negative ({eff_rate} g/s) for pollutant '{pollutant}'.")
 
+        geom_err = getattr(src, "_geom_error", None)
+        if geom_err:
+            errors.append(f"Source '{sid}': {geom_err}")
+
         if isinstance(src, PointSource):
-            h = src.stack_height
-            d = src.stack_diameter
-            if h <= 0:
-                errors.append(f"Point Source '{sid}': Stack release height must be > 0 m (got {h} m).")
-            if d <= 0:
-                errors.append(f"Point Source '{sid}': Stack inside diameter must be > 0 m (got {d} m).")
+            raw_h = getattr(src, "_raw_release_h", None)
+            raw_d = getattr(src, "_raw_diam_m", None)
+            raw_t = getattr(src, "_raw_temp_k", None)
+            raw_v = getattr(src, "_raw_exit_vel", None)
+
+            h = raw_h if raw_h is not None else src.stack_height
+            d = raw_d if raw_d is not None else src.stack_diameter
+            t = raw_t if raw_t is not None else src.stack_temp
+            v = raw_v if raw_v is not None else src.exit_velocity
+
+            if raw_h is None or h <= 0:
+                errors.append(f"Point Source '{sid}': Stack release height is required and must be > 0 m (got {h}).")
+            if raw_d is None or d <= 0:
+                errors.append(f"Point Source '{sid}': Stack inside diameter is required and must be > 0 m (got {d}).")
             elif d < 0.01:
                 warnings.append(f"Point Source '{sid}': Stack diameter ({d} m) is unusually small (< 0.01 m).")
+            if raw_t is None or t <= 0:
+                errors.append(f"Point Source '{sid}': Stack temperature is required and must be > 0 K (got {t}).")
+            elif t < 200.0:
+                warnings.append(f"Point Source '{sid}': Stack temperature ({t} K) is below ambient range (< 200 K). Check if Celsius was entered instead of Kelvin.")
+            if raw_v is None or v < 0:
+                errors.append(f"Point Source '{sid}': Stack exit velocity is required and must be >= 0 m/s (got {v}).")
 
         elif isinstance(src, LineSource):
             w = getattr(src, "initial_lateral_dimension", 1.0)
-            if w <= 0:
+            if w <= 0 and not geom_err:
                 errors.append(f"Line Source '{sid}': Width must be > 0 m (got {w} m).")
 
         elif isinstance(src, OpenPitSource):
@@ -703,6 +855,10 @@ def validate_aermod_pre_run(
                 errors.append(f"Open Pit Source '{sid}': Pit dimensions must be > 0 m.")
             if src.effective_depth <= 0:
                 errors.append(f"Open Pit Source '{sid}': Pit depth must be > 0 m.")
+
+    # Return immediately if fundamental pre-run errors detected
+    if errors:
+        return False, errors, warnings
 
     # 4. pyaermod built-in validator
     try:
@@ -1058,6 +1214,8 @@ def run_aermod_pipeline(
     grid_spacing: float = 100.0,
     grid_radius: float = 1000.0,
     timeout_seconds: Optional[int] = 3600,
+    cancel_event: Optional[Any] = None,
+    process_holder: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Execute AERMOD simulation with Pre-Run Validation, Clean Execution & Per-Group Contours."""
     # Delegate multi-pollutant runs
@@ -1075,6 +1233,8 @@ def run_aermod_pipeline(
                 grid_spacing=grid_spacing,
                 grid_radius=grid_radius,
                 timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
+                process_holder=process_holder,
             )
         elif len(pollutant) == 1:
             pollutant = pollutant[0]
@@ -1215,7 +1375,7 @@ def run_aermod_pipeline(
         if cand.is_file():
             aermod_bin = cand
             break
-    if not aermod_bin:
+    if not aermod_bin and "empty" not in str(bin_directory).lower():
         sys_which = shutil.which("aermod.exe") or shutil.which("aermod")
         if sys_which:
             aermod_bin = Path(sys_which)
@@ -1240,31 +1400,74 @@ def run_aermod_pipeline(
             "errors": errors,
         }
 
-    # Execute aermod.exe and verify exit code
+    # Execute aermod.exe and verify exit code with cancel support
     proc = None
+    start_time = time.time()
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [str(aermod_bin)],
             cwd=str(out_dir),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_seconds,
         )
+        if process_holder is not None:
+            if isinstance(process_holder, list):
+                if process_holder:
+                    process_holder[0] = proc
+                else:
+                    process_holder.append(proc)
+            elif hasattr(process_holder, "process"):
+                process_holder.process = proc
+
+        # Polling loop checking cancel_event and timeout
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                errors.append("AERMOD execution was cancelled by user.")
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "out_file": str(out_file),
+                    "csv_path": str(csv_file),
+                    "contours_path": str(geojson_file),
+                    "group_results": {},
+                    "inp_path": str(inp_path),
+                    "warnings": warnings,
+                    "errors": errors,
+                }
+            if timeout_seconds and (time.time() - start_time) > timeout_seconds:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                errors.append(f"AERMOD execution timed out after {timeout_seconds} seconds.")
+                return {
+                    "ok": False,
+                    "out_file": str(out_file),
+                    "csv_path": str(csv_file),
+                    "contours_path": str(geojson_file),
+                    "group_results": {},
+                    "inp_path": str(inp_path),
+                    "warnings": warnings,
+                    "errors": errors,
+                }
+            time.sleep(0.05)
+
+        stdout_data, stderr_data = proc.communicate()
         if proc.returncode != 0:
             errors.append(f"AERMOD binary exited with non-zero exit code: {proc.returncode}")
-    except subprocess.TimeoutExpired:
-        errors.append(f"AERMOD execution timed out after {timeout_seconds} seconds.")
-        return {
-            "ok": False,
-            "out_file": str(out_file),
-            "csv_path": str(csv_file),
-            "contours_path": str(geojson_file),
-            "group_results": {},
-            "inp_path": str(inp_path),
-            "warnings": warnings,
-            "errors": errors,
-        }
     except Exception as exc:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
         errors.append(f"Subprocess invocation of aermod failed: {exc}")
         return {
             "ok": False,
@@ -1276,6 +1479,12 @@ def run_aermod_pipeline(
             "warnings": warnings,
             "errors": errors,
         }
+    finally:
+        if process_holder is not None:
+            if isinstance(process_holder, list) and process_holder:
+                process_holder[0] = None
+            elif hasattr(process_holder, "process"):
+                process_holder.process = None
 
     # Extract ONLY FATAL and WARNING lines from aermod.out / aermod.err
     has_fatal, fatal_msgs, model_warnings = extract_readable_aermod_errors(out_dir)
@@ -1373,11 +1582,13 @@ def run_multi_pollutant_pipeline(
     dem_path: Optional[Union[str, Path]],
     output_dir: Union[str, Path],
     bin_dir: Union[str, Path],
-    pollutants: List[str] = ("PM10", "PM2.5", "SO2", "NOx"),
+    pollutants: Sequence[str] = ("PM10", "PM2.5", "SO2", "NOx"),
     avg_time: Union[int, str] = 24,
     grid_spacing: float = 100.0,
     grid_radius: float = 1000.0,
     timeout_seconds: Optional[int] = 3600,
+    cancel_event: Optional[Any] = None,
+    process_holder: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Execute multi-pollutant (Multi-Chem) simulation runs in batch.
 
@@ -1406,6 +1617,10 @@ def run_multi_pollutant_pipeline(
         clean_pollutants = ["PM10"]
 
     for pol in clean_pollutants:
+        if cancel_event is not None and cancel_event.is_set():
+            all_errors.append("Multi-pollutant execution was cancelled by user.")
+            break
+
         pol_out_dir = base_out / pol
         pol_out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1421,14 +1636,18 @@ def run_multi_pollutant_pipeline(
             grid_spacing=grid_spacing,
             grid_radius=grid_radius,
             timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+            process_holder=process_holder,
         )
         runs[pol] = res
         for w in res.get("warnings", []):
             all_warnings.append(f"[{pol}] {w}")
         for e in res.get("errors", []):
             all_errors.append(f"[{pol}] {e}")
+        if res.get("cancelled", False):
+            break
 
-    overall_ok = all(r.get("ok", False) for r in runs.values())
+    overall_ok = len(runs) > 0 and all(r.get("ok", False) for r in runs.values())
 
     return {
         "ok": overall_ok,

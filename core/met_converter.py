@@ -320,6 +320,27 @@ def validate_and_clean_met_dataframe(
                         )
                     )
 
+    # Check if first timestamp starts at midnight 00:00
+    if valid_indices:
+        first_idx = valid_indices[0]
+        first_d = parsed_dates[first_idx]
+        if first_d.hour == 0 and first_d.minute == 0:
+            prev_day = first_d.date() - pd.Timedelta(days=1).to_pytimedelta()
+            findings.append(
+                MetQAQCFinding(
+                    severity="WARNING",
+                    excel_row=first_idx + 2,
+                    column="datetime",
+                    value=str(first_d),
+                    message=(
+                        f"First record starts at 00:00 ({first_d}). Under default 'End of Hour' convention, "
+                        f"00:00 is treated as Hour 24 of the preceding day ({prev_day}), "
+                        f"which shifts full-year datasets into the previous calendar year. "
+                        f"If 00:00 represents the observation beginning at midnight, select 'Start of Hour' (00:00 = Hour 1)."
+                    ),
+                )
+            )
+
     # -------------------------------------------------------------------------
     # 2. Temperature Audit (temp_c)
     # -------------------------------------------------------------------------
@@ -850,6 +871,14 @@ def excel_to_sfc_pfl(
             # In meteorological convention, midnight 00:00 is Hour 24 of the PRECEDING day.
             # Subtract 1 day so that dates and Julian days run monotonically 1..24 for each day.
             dt_adjusted.loc[mask_midnight] = dt_series.loc[mask_midnight] - pd.Timedelta(days=1)
+        if len(raw_hours) > 0 and raw_hours[0] == 0:
+            import warnings
+            warnings.warn(
+                "First met record starts at 00:00. Under 'End of Hour' convention, 00:00 shifts to Hour 24 of previous day. "
+                "Consider selecting 'Start of Hour' if dataset begins at midnight.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     years = dt_adjusted.dt.year.to_numpy()
     months = dt_adjusted.dt.month.to_numpy()
@@ -932,7 +961,7 @@ def excel_to_sfc_pfl(
     sfc_header = (
         f"  {abs(lat):6.3f}{lat_card}  {abs(lon):6.3f}{lon_card}  "
         f"UA_ID:  {clean_site}  SF_ID:  {clean_site}  OS_ID:  {clean_site}  "
-        f"VERSION:  23132  SCREENING_DIAGNOSTIC\n"
+        f"VERSION: 23132  SCREENING_DIAGNOSTIC\n"
     )
 
     sfc_lines = [sfc_header]

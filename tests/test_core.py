@@ -109,8 +109,8 @@ def test_schema_attribute_validation():
     empty_pt = validate_attributes("POINT", {}, prefix_id="AUTO_1")
     assert empty_pt["source_id"] == "AUTO_1"
     assert empty_pt["src_group"] == "ALL"
-    assert empty_pt["release_h"] == 10.0
-    assert empty_pt["diam_m"] == 1.0
+    assert empty_pt["release_h"] is None
+    assert empty_pt["diam_m"] is None
 
 
 # =============================================================================
@@ -651,7 +651,7 @@ def test_run_multi_pollutant_pipeline_batch_directory_structure(tmp_path: Path):
     pollutants = ["PM10", "PM2.5", "SO2", "NOx"]
 
     batch_result = run_multi_pollutant_pipeline(
-        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0}]},
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
         sfc_path=sfc_dummy,
         pfl_path=pfl_dummy,
         dem_path=None,
@@ -688,7 +688,7 @@ def test_run_aermod_pipeline_graceful_missing_binary(tmp_path: Path):
     run_dir = tmp_path / "run"
 
     status = run_aermod_pipeline(
-        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0}]},
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
         sfc_path=sfc_dummy,
         pfl_path=pfl_dummy,
         dem_path=None,
@@ -868,7 +868,7 @@ def test_dem_fallback_to_flat_when_aermap_absent(tmp_path: Path):
     dem_dummy.write_text("DUMMY DEM")
 
     res = run_aermod_pipeline(
-        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0}]},
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
         sfc_path=sfc_dummy,
         pfl_path=pfl_dummy,
         dem_path=dem_dummy,
@@ -1537,6 +1537,10 @@ def test_pre_run_check_validates_all_pollutants(tmp_path: Path):
             "source_id": "STACK_1",
             "x": 100.0,
             "y": 100.0,
+            "release_h": 35.0,
+            "temp_k": 400.0,
+            "exit_vel": 12.0,
+            "diam_m": 2.0,
             "emis_rate": None,
             "emis_pm10": 4.0,
             "emis_so2": None,  # Missing SO2
@@ -1608,8 +1612,8 @@ def test_qgis_null_handled_as_blank():
     assert validated["emis_pm10"] is None
     assert validated["emis_so2"] is None
     assert validated["emis_nox"] is None
-    # release_h gets default 10.0 because input was NULL
-    assert validated["release_h"] == 10.0
+    # release_h is None because input was NULL and POINT fields now strictly require explicit values
+    assert validated["release_h"] is None
     assert validated["diam_m"] == 2.0
 
     # get_effective_emission_rate returns None when all rates are NULL/blank
@@ -1760,5 +1764,331 @@ def test_group_names_no_collision():
     assert g1 != g2
     assert g1 == "HAUL_R_N"
     assert g2 == "HAUL_R_S"
+
+
+def test_vertex_typo_raises_error(tmp_path: Path):
+    """High 2: Verify that typos in coordinates (e.g. 65O500 with letter O) raise ValueError with sheet and row."""
+    from aermod_qgis.core.source_excel import import_sources_from_excel, _parse_vertices
+    import pytest
+
+    # Direct parse test
+    with pytest.raises(ValueError) as excinfo:
+        _parse_vertices("65O500 2500000; 650600 2500100")
+    assert "65O500" in str(excinfo.value) or "Non-numeric token" in str(excinfo.value)
+
+    # Excel workbook import test
+    xlsx_path = tmp_path / "typo_sources.xlsx"
+    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+        pd.DataFrame([{"Parameter": "CRS", "Value": "EPSG:32643"}]).to_excel(writer, sheet_name="PROJECT_INFO", index=False)
+        pd.DataFrame([{
+            "source_id": "ROAD_TYPO",
+            "src_group": "ALL",
+            "emis_rate": 2.0,
+            "release_h": 0.0,
+            "width_m": 10.0,
+            "init_sz": 1.0,
+            "vertices": "65O500 2500000; 650600 2500100",
+        }]).to_excel(writer, sheet_name="LINE", index=False)
+
+    with pytest.raises(ValueError) as excinfo_excel:
+        import_sources_from_excel(xlsx_path)
+    err_str = str(excinfo_excel.value)
+    assert "Sheet 'LINE'" in err_str
+    assert "Row 2" in err_str
+    assert "ROAD_TYPO" in err_str
+
+
+def test_openpit_custom_polygon_preserved_roundtrip(tmp_path: Path):
+    """High 4: Verify diamond-shaped (irregular) open pit preserves its polygon vertices on Excel export/import."""
+    from aermod_qgis.core.source_excel import export_sources_to_excel, import_sources_from_excel
+
+    diamond_verts = [(650000.0, 2500000.0), (650500.0, 2500500.0), (650000.0, 2501000.0), (649500.0, 2500500.0)]
+    sources_in = {
+        "crs": "EPSG:32643",
+        "OPENPIT": [{
+            "source_id": "PIT_DIAMOND",
+            "src_group": "MINING",
+            "emis_rate": 5.0,
+            "release_h": 0.0,
+            "x_dimension": 1000.0,
+            "y_dimension": 1000.0,
+            "pit_depth": 30.0,
+            "vertices": diamond_verts,
+        }]
+    }
+    out_xlsx = tmp_path / "diamond_pit.xlsx"
+    export_sources_to_excel(sources_in, out_xlsx)
+    assert out_xlsx.is_file()
+
+    imported = import_sources_from_excel(out_xlsx)
+    pit = imported["OPENPIT"][0]
+    assert pit["source_id"] == "PIT_DIAMOND"
+    assert pit["vertices"] == diamond_verts
+    assert pit.get("_dimensions_edited") is False
+
+
+def test_first_timestamp_midnight_warning():
+    """High 5: Verify QA/QC audit report warns when first record starts at 00:00."""
+    from aermod_qgis.core.met_converter import validate_and_clean_met_dataframe
+
+    dates = pd.date_range("2025-01-01 00:00:00", periods=5, freq="h")
+    df = pd.DataFrame({
+        "datetime": dates,
+        "wd": [180.0] * 5,
+        "ws": [3.0] * 5,
+        "temp_c": [20.0] * 5,
+        "rh": [60.0] * 5,
+        "cloud": [3.0] * 5,
+    })
+    matched = {"datetime": "datetime", "wd": "wd", "ws": "ws", "temp_c": "temp_c", "rh": "rh", "cloud": "cloud"}
+    _, report = validate_and_clean_met_dataframe(df, matched)
+    warn_msgs = [f.message for f in report.warnings]
+    assert any("First record starts at 00:00" in msg and "Start of Hour" in msg for msg in warn_msgs)
+
+
+def test_long_road_names_no_collision():
+    """Verify long road names with shared prefixes (HAUL_ROAD_NORTH vs HAUL_ROAD_SOUTH) generate distinct segment IDs <= 12 chars."""
+    from aermod_qgis.core.aermod_runner import _normalize_sources
+
+    road_n = {
+        "source_id": "HAUL_ROAD_NORTH",
+        "src_group": "ALL",
+        "emis_rate": 4.0,
+        "width_m": 12.0,
+        "vertices": [(100.0, 100.0), (200.0, 200.0), (300.0, 300.0)],
+    }
+    road_s = {
+        "source_id": "HAUL_ROAD_SOUTH",
+        "src_group": "ALL",
+        "emis_rate": 4.0,
+        "width_m": 12.0,
+        "vertices": [(400.0, 400.0), (500.0, 500.0), (600.0, 600.0)],
+    }
+    pyaermod_sources, _, _ = _normalize_sources({"LINE": [road_n, road_s]})
+    sids = [src.source_id for src in pyaermod_sources]
+    assert len(sids) == 4
+    assert len(set(sids)) == 4  # All distinct!
+    for sid in sids:
+        assert len(sid) <= 12, f"Segment ID '{sid}' exceeds 12 chars"
+
+
+def test_duplicate_road_vertices_filtered():
+    """Verify consecutive duplicate vertices (from mouse double-clicks) are filtered without creating 0-length errors."""
+    from aermod_qgis.core.aermod_runner import _normalize_sources
+
+    road = {
+        "source_id": "ROAD_DUP",
+        "src_group": "ALL",
+        "emis_rate": 2.0,
+        "width_m": 10.0,
+        "vertices": [(0.0, 0.0), (0.0, 0.0), (100.0, 100.0), (100.002, 100.002), (200.0, 200.0)],
+    }
+    pyaermod_sources, _, _ = _normalize_sources({"LINE": [road]})
+    # Should create 2 distinct segments: (0,0)->(100,100) and (100,100)->(200,200)
+    assert len(pyaermod_sources) == 2
+    for src in pyaermod_sources:
+        assert not hasattr(src, "_geom_error")
+
+
+def test_point_source_missing_stack_params_fail_pre_run(tmp_path: Path):
+    """High 3: Verify stacks with missing/blank release_h, temp_k, exit_vel, or diam_m fail pre-run validation."""
+    sfc_dummy = tmp_path / "valid.sfc"
+    pfl_dummy = tmp_path / "valid.pfl"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+
+    sources = {
+        "POINT": [{
+            "source_id": "STACK_BLANK",
+            "x": 500000.0,
+            "y": 4000000.0,
+            "emis_rate": 5.0,
+            # release_h, temp_k, exit_vel, diam_m all omitted/None
+        }]
+    }
+    is_valid, errors, _ = validate_aermod_pre_run(sources, sfc_dummy, pfl_dummy)
+    assert is_valid is False
+    assert any("STACK_BLANK" in err and "Stack release height is required" in err for err in errors)
+    assert any("STACK_BLANK" in err and "Stack inside diameter is required" in err for err in errors)
+    assert any("STACK_BLANK" in err and "Stack temperature is required" in err for err in errors)
+    assert any("STACK_BLANK" in err and "Stack exit velocity is required" in err for err in errors)
+
+
+def test_subprocess_cancel_kills_process(tmp_path: Path):
+    """High 1: Verify that cancel_event terminates pipeline run cleanly."""
+    import threading
+
+    sfc_dummy = tmp_path / "site.sfc"
+    pfl_dummy = tmp_path / "site.pfl"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+
+    cancel_event = threading.Event()
+    cancel_event.set()  # Pre-cancelled
+
+    res = run_aermod_pipeline(
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
+        sfc_path=sfc_dummy,
+        pfl_path=pfl_dummy,
+        dem_path=None,
+        output_dir=tmp_path / "cancel_run",
+        bin_dir="/usr/local/bin",
+        pollutant="PM10",
+        cancel_event=cancel_event,
+    )
+    assert res["ok"] is False
+    assert res.get("cancelled") is True
+    assert any("cancelled" in err.lower() for err in res["errors"])
+
+
+def test_real_epa_aermod_end_to_end_run(tmp_path: Path):
+    """Real EPA Execution: Run full pipeline using compiled official EPA AERMOD binary.
+
+    Verifies:
+    1. Realistic 24-hr met file conversion via excel_to_sfc_pfl.
+    2. Multi-source inventory (POINT, LINE, AREAPOLY, OPENPIT) with distinct source groups.
+    3. Official EPA AERMOD binary execution and generation of 'AERMOD Finishes Successfully' in aermod.out.
+    4. Valid .PLT generation and contour GeoJSON outputs with non-zero concentrations.
+    """
+    aermod_bin = Path("/usr/local/bin/aermod")
+    if not aermod_bin.is_file():
+        pytest.skip("Native EPA AERMOD binary not present at /usr/local/bin/aermod")
+
+    # 1. Generate realistic 24-hr met Excel file
+    dates = pd.date_range("2024-06-01 01:00:00", periods=24, freq="h")
+    np.random.seed(42)
+    met_df = pd.DataFrame({
+        "datetime": dates,
+        "wd": [180.0, 190.0, 200.0, 210.0, 220.0, 230.0, 240.0, 250.0,
+               260.0, 270.0, 280.0, 270.0, 260.0, 250.0, 240.0, 230.0,
+               220.0, 210.0, 200.0, 190.0, 180.0, 170.0, 160.0, 170.0],
+        "ws": [3.5, 4.0, 4.2, 3.8, 4.5, 5.0, 5.5, 6.0,
+               6.2, 5.8, 5.0, 4.5, 4.0, 3.5, 3.0, 2.8,
+               2.5, 2.8, 3.0, 3.2, 3.5, 3.2, 3.0, 3.2],
+        "temp_c": [28.0, 27.5, 27.0, 26.5, 26.0, 27.0, 29.0, 31.0,
+                  33.0, 34.5, 35.0, 35.5, 35.0, 34.0, 33.0, 31.5,
+                  30.0, 29.5, 29.0, 28.5, 28.2, 28.0, 28.0, 28.1],
+        "rh": [65.0, 68.0, 70.0, 72.0, 75.0, 70.0, 60.0, 52.0,
+               48.0, 45.0, 42.0, 40.0, 42.0, 46.0, 50.0, 55.0,
+               58.0, 60.0, 62.0, 64.0, 65.0, 65.0, 65.0, 65.0],
+        "cloud": [2, 2, 3, 3, 4, 3, 2, 2,
+                  1, 1, 2, 2, 3, 3, 4, 4,
+                  3, 3, 2, 2, 2, 2, 2, 2],
+    })
+    xlsx_path = tmp_path / "met_24hr.xlsx"
+    met_df.to_excel(xlsx_path, index=False)
+
+    met_out = tmp_path / "met_out"
+    sfc_path, pfl_path = excel_to_sfc_pfl(
+        xlsx_path=xlsx_path,
+        out_dir=met_out,
+        lat=21.15,
+        lon=79.08,
+        hour_convention="start_of_hour",
+    )
+    assert sfc_path.is_file()
+    assert pfl_path.is_file()
+
+    # 2. Multi-source inventory in UTM Zone 44N (EPSG:32644 meters)
+    sources = {
+        "crs": "EPSG:32644",
+        "POINT": [{
+            "source_id": "MAIN_STACK",
+            "src_group": "STACKS",
+            "x": 300000.0,
+            "y": 2340000.0,
+            "base_elev": 10.0,
+            "release_h": 60.0,
+            "temp_k": 430.0,
+            "exit_vel": 18.0,
+            "diam_m": 3.0,
+            "emis_rate": 15.0,
+        }],
+        "LINE": [{
+            "source_id": "HAUL_ROUTE",
+            "src_group": "HAUL_RD",
+            "x_start": 300000.0,
+            "y_start": 2340000.0,
+            "x_end": 300800.0,
+            "y_end": 2340600.0,
+            "base_elev": 10.0,
+            "release_h": 0.0,
+            "width_m": 12.0,
+            "init_sz": 1.5,
+            "emis_rate": 2.5,
+        }],
+        "AREAPOLY": [{
+            "source_id": "COAL_YARD",
+            "src_group": "STORAGE",
+            "vertices": [
+                (299500.0, 2339500.0),
+                (299800.0, 2339500.0),
+                (299800.0, 2339800.0),
+                (299500.0, 2339800.0),
+            ],
+            "base_elev": 10.0,
+            "release_h": 3.0,
+            "init_sz": 1.5,
+            "emis_rate": 1.8,
+        }],
+        "OPENPIT": [{
+            "source_id": "NORTH_PIT",
+            "src_group": "MINING",
+            "x": 301200.0,
+            "y": 2341200.0,
+            "x_dimension": 600.0,
+            "y_dimension": 400.0,
+            "pit_depth": 25.0,
+            "base_elev": 10.0,
+            "release_h": 0.0,
+            "emis_rate": 8.0,
+        }],
+    }
+
+    # 3. Execute AERMOD pipeline with official binary
+    run_dir = tmp_path / "epa_run"
+    status = run_aermod_pipeline(
+        sources_geojson_dict=sources,
+        sfc_path=sfc_path,
+        pfl_path=pfl_path,
+        dem_path=None,
+        output_dir=run_dir,
+        bin_dir="/usr/local/bin",
+        pollutant="PM10",
+        avg_time=24,
+        grid_spacing=100.0,
+        grid_radius=1500.0,
+    )
+
+    # 4. Verify AERMOD finished successfully
+    assert status["ok"] is True, f"AERMOD run failed: {status.get('errors')}"
+    out_file = Path(status["out_file"])
+    assert out_file.is_file()
+    out_content = out_file.read_text(encoding="latin-1")
+    assert "AERMOD FINISHES SUCCESSFULLY" in out_content.upper()
+
+    # 5. Verify results.csv and contours.geojson
+    csv_file = Path(status["csv_path"])
+    assert csv_file.is_file()
+    df_res = pd.read_csv(csv_file)
+    assert len(df_res) > 0
+    assert "max_conc" in df_res.columns
+    assert df_res["max_conc"].max() > 0.0, "Expected non-zero ground-level concentrations"
+
+    geojson_file = Path(status["contours_path"])
+    assert geojson_file.is_file()
+    with open(geojson_file, "r") as f:
+        gj_data = json.load(f)
+    assert gj_data["type"] == "FeatureCollection"
+    assert len(gj_data["features"]) > 0
+
+    # 6. Verify per-group results exist
+    grp_res = status.get("group_results", {})
+    assert "ALL" in grp_res
+    for grp in ["STACKS", "HAUL_RD", "STORAGE", "MINING"]:
+        assert grp in grp_res, f"Expected group '{grp}' in group_results"
+        assert Path(grp_res[grp]["csv_path"]).is_file()
+        assert Path(grp_res[grp]["contours_path"]).is_file()
+
 
 

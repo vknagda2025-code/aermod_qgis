@@ -34,7 +34,7 @@ aermod_qgis/
 ├── bin/
 │   └── README.md               # Instructions to place official EPA aermod.exe and aermap.exe here
 ├── tests/
-│   └── test_core.py            # Pytest unit tests for all core modules (45 tests)
+│   └── test_core.py            # Pytest unit tests for all core modules (53 tests)
 ├── MANUAL.md                   # Complete Installation & User Manual
 ├── requirements.txt            # pyaermod, pandas, openpyxl, numpy, matplotlib, pyproj, pytest
 └── README.md                   # Windows 11 installation and user guide
@@ -45,8 +45,9 @@ aermod_qgis/
 ## Priority 1 Features Included
 
 ### 1. Pre-Run Validation & Readable Error Checks
-- **Pre-Execution Linting**: Catches missing or zero stack release heights, negative emission rates, non-positive stack inside diameters, and invalid/empty `.sfc` or `.pfl` files *before* invoking `aermod.exe`.
-- **AERMOD Output Parser**: Instead of forcing environmental consultants to hunt through thousands of lines in raw `aermod.out` files, the plugin extracts only `FATAL` and `WARNING` messages and surfaces them in a readable pop-up dialog and log panel.
+- **Pre-Execution Linting**: Catches missing or zero stack release heights, temperatures, velocities, and diameters (no silent arbitrary defaults), negative emission rates, non-projected/imperial CRSs, and invalid/empty `.sfc` or `.pfl` files *before* invoking `aermod.exe`.
+- **AERMOD Output Parser**: Instead of forcing environmental consultants to hunt through thousands of lines in raw `aermod.out` files, the plugin extracts only `FATAL` and `WARNING` messages (including meteorological runtime errors such as `MX E450`) and surfaces them in a readable pop-up dialog and log panel.
+- **EPA Binary Verification**: Requires official `AERMOD FINISHES SUCCESSFULLY` completion status from compiled US EPA executables.
 
 ### 2. Source Groups (`SRCGROUP`) & Per-Group Contours
 - **Source Apportionment**: Tag any source with a group tag (e.g., `MINING`, `HAUL_RD`, `CHP`, `ALL`). Group tags are automatically sanitized to EPA AERMOD's 8-character keyword limit.
@@ -54,12 +55,17 @@ aermod_qgis/
 
 ### 3. Excel Import / Export for Emission Sources (AERMOD View Style)
 - **Export Template**: Click **Export Sources to Excel** to export the entire digitised inventory into an `.xlsx` workbook with dedicated sheets for `PROJECT_INFO`, `POINT`, `LINE`, `AREAPOLY`, and `OPENPIT`.
-- **Bulk Editing**: Environmental engineers can edit emission rates, stack parameters, and coordinates in Excel.
-- **Import Back to QGIS**: Click **Import Sources from Excel** to populate native QGIS layers with full geometry and attributes intact.
+- **Custom Polygon Preservation**: `OPENPIT` custom polygon geometries (trapezoids, diamonds, irregular quarry shapes) are recorded in the `vertices` column and strictly preserved during re-import.
+- **Strict Coordinate Validation**: Coordinate typos (e.g., `65O500` with the letter O) halt import immediately, identifying the exact sheet name, row number, and source ID.
+- **Import Back to QGIS**: Click **Import Sources from Excel** to populate native QGIS layers with full geometry and attributes intact, operating within an undoable edit session.
 
 ### 4. Multi-Pollutant Runs (Multi-Chem)
 - **Batch Processing**: Run dispersion models for multiple pollutants (`PM10`, `PM2.5`, `SO2`, `NOx`) from the exact same geometry without duplicating QGIS projects or layers.
 - **Clean Segregation**: Runs are executed in clean, dedicated subdirectories (`<output_dir>/PM10/`, `<output_dir>/PM2.5/`, etc.) with properly formatted AERMOD keywords (`PM10`, `PM25`, `SO2`, `NO2`).
+
+### 5. Process Management & Instant Subprocess Cancellation
+- **Asynchronous Execution**: AERMOD simulation runs inside a background worker thread (`QThread`) using `subprocess.Popen`.
+- **Zero Orphaned Processes**: Clicking **Cancel**, closing the DockWidget, or unloading the plugin sends an immediate `proc.kill()` to terminate `aermod.exe` / `aermap.exe`, eliminating orphan background processes and file contention.
 
 ---
 
@@ -187,7 +193,7 @@ To run the automated headless test suite:
 pytest tests/test_core.py -v
 ```
 
-All 45 core test scenarios execute headlessly without QGIS or PyQt:
+All 53 core test scenarios execute headlessly without QGIS or PyQt:
 1. `test_schema_definitions`: Schema verification with `src_group` and multi-pollutant fields
 2. `test_schema_attribute_validation`: Attribute coercion, sanitization, and defaults
 3. `test_excel_to_sfc_pfl_24hr_synthetic`: 24-hr met conversion, 1-24 hour convention, calm handling
@@ -233,3 +239,11 @@ All 45 core test scenarios execute headlessly without QGIS or PyQt:
 43. `test_bent_roads_modeled_as_multi_segment_lines`: Divides polyline bent roads into multi-segment LineSource elements with length-proportional emissions
 44. `test_missing_aermod_out_flagged_as_fatal`: Flags missing `aermod.out` as fatal execution error
 45. `test_group_names_no_collision`: Truncates source groups to $\le 8$ characters with suffix preservation to prevent collisions
+46. `test_vertex_typo_raises_error`: Validates coordinate numbers and catches letter typos (`65O500`) with sheet/row context
+47. `test_openpit_custom_polygon_preserved_roundtrip`: Preserves custom polygon shape on round-trip Excel export/import
+48. `test_first_timestamp_midnight_warning`: Emits advisory QA/QC warning when first record begins at 00:00 under End of Hour
+49. `test_long_road_names_no_collision`: Generates collision-free $\le 12$-character IDs for multi-segment lines with similar names
+50. `test_duplicate_road_vertices_filtered`: Filters consecutive duplicate/double-click vertices in polyline road geometries
+51. `test_point_source_missing_stack_params_fail_pre_run`: Halts pre-run validation if stack height, temperature, velocity, or diameter are omitted
+52. `test_subprocess_cancel_kills_process`: Verifies `proc.kill()` cleanly terminates running subprocess on cancellation
+53. `test_real_epa_aermod_end_to_end_run`: Full end-to-end execution of official compiled US EPA AERMOD binary with `AERMOD FINISHES SUCCESSFULLY` and contours

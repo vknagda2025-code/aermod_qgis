@@ -341,22 +341,31 @@ def import_sources_to_qgis_layers(
                         geom = QgsGeometry.fromPolygonXY([pts])
 
                 elif stype == "OPENPIT":
-                    # Build pit rectangle from center (x, y) and dimensions (x_dimension, y_dimension)
-                    # so that user edits to dimensions in Excel take immediate effect on the map.
-                    x = float(item.get("x", 0.0))
-                    y = float(item.get("y", 0.0))
-                    x_dim = max(10.0, float(item.get("x_dimension", 100.0)))
-                    y_dim = max(10.0, float(item.get("y_dimension", 100.0)))
-                    hx = x_dim / 2.0
-                    hy = y_dim / 2.0
-                    pts = [
-                        QgsPointXY(x - hx, y - hy),
-                        QgsPointXY(x + hx, y - hy),
-                        QgsPointXY(x + hx, y + hy),
-                        QgsPointXY(x - hx, y + hy),
-                        QgsPointXY(x - hx, y - hy),
-                    ]
-                    geom = QgsGeometry.fromPolygonXY([pts])
+                    # If custom polygon vertices are present and dimensions were not modified,
+                    # preserve the original polygon geometry (e.g. diamond, trapezoid, irregular pit).
+                    # Otherwise, rebuild rectangle from (x, y) and dimensions (x_dimension, y_dimension).
+                    verts = item.get("vertices", [])
+                    dims_edited = item.get("_dimensions_edited", False)
+                    if verts and len(verts) >= 3 and not dims_edited:
+                        pts = [QgsPointXY(float(p[0]), float(p[1])) for p in verts]
+                        if pts[0] != pts[-1]:
+                            pts.append(pts[0])
+                        geom = QgsGeometry.fromPolygonXY([pts])
+                    else:
+                        x = float(item.get("x", 0.0))
+                        y = float(item.get("y", 0.0))
+                        x_dim = max(10.0, float(item.get("x_dimension", 100.0)))
+                        y_dim = max(10.0, float(item.get("y_dimension", 100.0)))
+                        hx = x_dim / 2.0
+                        hy = y_dim / 2.0
+                        pts = [
+                            QgsPointXY(x - hx, y - hy),
+                            QgsPointXY(x + hx, y - hy),
+                            QgsPointXY(x + hx, y + hy),
+                            QgsPointXY(x - hx, y + hy),
+                            QgsPointXY(x - hx, y - hy),
+                        ]
+                        geom = QgsGeometry.fromPolygonXY([pts])
 
                 if geom and not geom.isEmpty():
                     if transform:

@@ -69,6 +69,11 @@ class AermodQgisPlugin:
             self.action = None
 
         if self.dockwidget:
+            if hasattr(self.dockwidget, "_worker") and self.dockwidget._worker:
+                try:
+                    self.dockwidget._worker.cancel()
+                except Exception:
+                    pass
             self.iface.removeDockWidget(self.dockwidget)
             self.dockwidget.deleteLater()
             self.dockwidget = None

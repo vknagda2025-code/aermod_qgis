@@ -96,7 +96,22 @@ class AermodExecutionThread(QThread):
 
     def __init__(self, run_kwargs: Dict[str, Any]):
         super().__init__()
-        self.run_kwargs = run_kwargs
+        import threading
+        self.run_kwargs = dict(run_kwargs)
+        self.cancel_event = threading.Event()
+        self.process_holder: List[Any] = [None]
+        self.run_kwargs["cancel_event"] = self.cancel_event
+        self.run_kwargs["process_holder"] = self.process_holder
+
+    def cancel(self):
+        """Signal cancellation and immediately kill running subprocess."""
+        self.cancel_event.set()
+        proc = self.process_holder[0] if self.process_holder else None
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def run(self):
         try:
@@ -115,6 +130,7 @@ class AermodDockWidget(QDockWidget):
         self.iface = iface
         self.setWindowTitle("AERMOD EIA Helper")
         self.setObjectName("AermodDockWidget")
+        self._worker: Optional[AermodExecutionThread] = None
 
         if not HAS_GUI:
             return
@@ -450,7 +466,9 @@ class AermodDockWidget(QDockWidget):
             QMessageBox.information(
                 self,
                 "Import Complete",
-                f"Successfully imported {total_loaded} source feature(s) from Excel:\n{summary}{warn_msg}",
+                f"Successfully imported {total_loaded} source feature(s) from Excel:\n{summary}{warn_msg}\n\n"
+                "Note: Layer edit sessions remain active. Remember to save your layer edits in QGIS "
+                "(or use Edit > Undo / Ctrl+Z if you wish to revert).",
             )
         except Exception as exc:
             QMessageBox.critical(self, "Import Error", f"Failed to import sources from Excel: {exc}")
@@ -713,8 +731,12 @@ class AermodDockWidget(QDockWidget):
                 self._handle_pipeline_error(str(exc))
 
     def _on_cancel_clicked(self):
-        if self._worker and self._worker.isRunning():
+        if self._worker:
             self.txt_run_log.append("\n⚠️ Canceling simulation...")
+            try:
+                self._worker.cancel()
+            except Exception:
+                pass
             try:
                 self._worker.terminate()
             except Exception:
@@ -725,7 +747,11 @@ class AermodDockWidget(QDockWidget):
             self.txt_run_log.append("Simulation canceled by user.")
 
     def closeEvent(self, event):
-        if self._worker and self._worker.isRunning():
+        if self._worker:
+            try:
+                self._worker.cancel()
+            except Exception:
+                pass
             try:
                 self._worker.terminate()
             except Exception:

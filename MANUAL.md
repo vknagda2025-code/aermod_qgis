@@ -233,6 +233,8 @@ Clicking **Check / Audit Met Data** runs an automated audit before file generati
 - **Calm Wind Processing**: Preserves true calm wind records (0.0 m/s) so that AERMOD's regulatory calm-hour routine applies native calm-hour treatment without artificial wind direction bias.
 - **Sentinel Replacement**: Auto-interpolates isolated `-999` or `NaN` values with clear warning logs.
 - **Hour Convention**: Automatically shifts standard `00:00 - 23:00` timestamps into AERMOD's required `01:00 - 24:00` convention.
+  - *Midnight 00:00 Warning*: When using the standard "End of Hour" convention, a record starting at `00:00` shifts to Hour 24 of the preceding day. The auditor emits an explicit advisory warning suggesting "Start of Hour" if your meteorological dataset starts at midnight on Day 1.
+- **AERMET Header Format Compliance**: The surface file (`.sfc`) header is generated strictly conforming to US EPA AERMET v23132 Fortran fixed-format read specifications (`VERSION: 23132` with single space). This guarantees compatibility with EPA AERMOD Fortran read routines (`BUFFER(K+8:K+13)` in `meset.f`) preventing version mismatch fatal errors (`ME E395`).
 
 ---
 
@@ -247,14 +249,22 @@ Tab 2 provides 4 fixed-schema source types conforming strictly to EPA AERMOD def
 | **`AREAPOLY`**| Polygon | `source_id` (str), `src_group` (str), `emis_rate` ($\text{g/s}$), `release_h` ($\text{m}$), `init_sz` ($\text{m}$), `base_elev` ($\text{m}$) | Coal stockpiles, fugitive dust tailings, wastewater treatment lagoons |
 | **`OPENPIT`** | Polygon | `source_id` (str), `src_group` (str), `emis_rate` ($\text{g/s}$), `release_h` ($\text{m}$), `pit_depth` ($\text{m}$), `base_elev` ($\text{m}$) | Open-cast coal/iron mines, granite quarries, aggregate excavations |
 
+#### Source Attribute Specifications & Validation Rules
+- **Mandatory Point Stack Parameters**: `release_h`, `temp_k`, `exit_vel`, and `diam_m` have **no arbitrary defaults** (`None` by default). Leaving any of these fields blank or non-positive halts pre-run validation with an explicit error specifying the source ID and invalid parameter.
+- **Line Sources (Haul Roads)**: Multi-vertex polyline roads are automatically decomposed into length-proportional linear segments. Consecutive duplicate vertices (e.g., from double-clicking during digitizing, distance $< 0.01\text{ m}$) are automatically pruned. Multi-segment roads generate collision-free, $\le 12$-character source IDs (e.g., `HAUL_RD_N01`, `HAUL_RD_S01`) ensuring distinct identifiers in `SRCGROUP` cards.
+- **Open Pit Polygon Geometry**: Pits support arbitrary polygon shapes (such as trapezoids, diamonds, or irregular quarry boundaries). The Excel export records the full polygon in the `vertices` column. During Excel re-import, custom polygon geometry is strictly preserved unless bounding dimensions (`length_x`, `width_y`, etc.) were explicitly modified in Excel.
+- **Emission Rates & Area Normalization**: Field inputs are entered as total mass rates ($\text{g/s}$). The engine automatically normalizes `LINE`, `AREAPOLY`, and `OPENPIT` emissions into area-based rates ($\text{g}/(\text{s}\cdot\text{m}^2)$) required by AERMOD's dispersion solver.
+
 #### Bulk Editing via Excel Templates (AERMOD View Style)
 For large inventories with dozens of sources:
 1. Click **Export Sources to Excel**:
    - Creates a multi-sheet `.xlsx` file containing `PROJECT_INFO`, `POINT`, `LINE`, `AREAPOLY`, and `OPENPIT`.
    - Populates coordinates ($x, y$ or vertex list) and all physical emission parameters.
 2. Edit numbers in Excel (e.g. apply emission reductions or new stack heights).
+   - *Strict Coordinate Validation*: The importer strictly checks coordinate numbers. Any typos (such as `65O500` with the letter O) immediately halt the import, identifying the exact sheet name, row number, and source ID.
 3. Click **Import Sources from Excel**:
-   - Re-imports geometry and attributes directly into QGIS vector layers.
+   - Prompts user to confirm replacement or append.
+   - Re-imports geometry and attributes cleanly into QGIS vector layers inside an edit session. A popup confirms import and reminds the user to save edits or use `Ctrl+Z` to undo.
 
 ---
 
@@ -304,18 +314,29 @@ Instead of creating duplicate QGIS projects for different chemicals:
 
 ---
 
-### 5.5 Pre-Run Validation & Error Extraction
+### 5.5 Pre-Run Validation, Subprocess Cancellation & Error Extraction
 
-To avoid model crashes:
-1. **Pre-Run Linting**: Before `aermod.exe` is called, the runner checks:
-   - Release height $H > 0\text{ m}$
-   - Stack diameter $D > 0\text{ m}$
-   - Emission rate $Q \ge 0\text{ g/s}$
-   - File accessibility of `.sfc` and `.pfl`
-2. **Error Filter**: If AERMOD halts, the plugin intercepts `aermod.err` and `aermod.out`, extracting only `FATAL ERROR MESSAGES` and displaying them in a popup window:
+To guarantee EIA regulatory compliance and prevent model crashes:
+
+1. **Pre-Run Linting & Input Verification**:
+   - **Stack Parameters**: Ensures point sources specify $H > 0\text{ m}$, $T > 0\text{ K}$, $V \ge 0\text{ m/s}$, and $D > 0\text{ m}$. Missing parameters or blanks halt immediately before binary invocation.
+   - **Source & Group IDs**: Verifies source IDs do not exceed 12 characters and source group names do not exceed 8 characters (EPA AERMOD keyword limits).
+   - **Emission Rates**: Ensures all selected pollutant rates are strictly non-negative and non-blank.
+   - **CRS Projection**: Rejects geographic coordinate systems (`EPSG:4326`, `EPSG:4269`) and imperial foot units (`EPSG:2263`), enforcing projected metric grids (UTM).
+   - **Meteorological Files**: Verifies read permissions, non-empty files, and sequential dates in `.sfc` and `.pfl`.
+
+2. **Clean Subprocess Execution & Cancellation**:
+   - Model execution runs inside a background worker thread (`QThread`) utilizing `subprocess.Popen`.
+   - **Immediate Process Termination**: Clicking the **Cancel** button, closing the DockWidget, or unloading the plugin immediately calls `proc.kill()` on the running `aermod.exe` or `aermap.exe` process. This completely eliminates orphaned background processes in Windows Task Manager and prevents multiple models from conflicting in the same working directory.
+
+3. **Official US EPA Verification & Error Extraction**:
+   - Tested and verified against official compiled US EPA AERMOD binaries.
+   - Requires the official `AERMOD FINISHES SUCCESSFULLY` completion banner in `aermod.out`. If the banner is missing, the run is flagged as a failure even if an incomplete plotfile was written.
+   - If AERMOD halts, the plugin intercepts `aermod.err` and `aermod.out`, extracting only `FATAL` and `WARNING` messages (including meteorological runtime errors such as `MX E450`) and presenting them in a structured dialog:
    ```text
    [AERMOD FATAL ERROR]
    SO E100 Source STACK_01: Stack exit velocity cannot be negative.
+   ME E450 Met data error: Incompatible surface file record format.
    ```
 
 ---
@@ -355,8 +376,8 @@ cd aermod_qgis
 pytest tests/test_core.py -v
 ```
 
-### Included Test Suite (45 Scenarios)
-The headless unit test suite (`tests/test_core.py`) covers 45 comprehensive scenarios:
+### Included Test Suite (53 Scenarios)
+The headless unit test suite (`tests/test_core.py`) covers 53 comprehensive scenarios:
 1. `test_schema_definitions`: Validates schema fields and `src_group` tags.
 2. `test_schema_attribute_validation`: Tests data coercion and default values.
 3. `test_excel_to_sfc_pfl_24hr_synthetic`: 24-hour met conversion without NaNs.
@@ -402,6 +423,14 @@ The headless unit test suite (`tests/test_core.py`) covers 45 comprehensive scen
 43. `test_bent_roads_modeled_as_multi_segment_lines`: Divides polyline bent roads into multi-segment LineSource elements with length-proportional emissions and segment IDs in `SRCGROUP`.
 44. `test_missing_aermod_out_flagged_as_fatal`: Flags missing `aermod.out` as fatal execution error.
 45. `test_group_names_no_collision`: Truncates source groups to $\le 8$ characters with suffix preservation to prevent group name collisions.
+46. `test_vertex_typo_raises_error`: Catches non-numeric coordinate tokens (e.g. `65O500` with letter O) with exact sheet name, row number, and source ID.
+47. `test_openpit_custom_polygon_preserved_roundtrip`: Verifies custom non-rectangular pit polygon geometries (e.g. diamond/trapezoid) are strictly preserved during Excel round-trip.
+48. `test_first_timestamp_midnight_warning`: Emits an advisory warning when meteorological data starts at `00:00` under "End of Hour" convention.
+49. `test_long_road_names_no_collision`: Generates distinct, collision-free $\le 12$-character segment IDs for multi-segment lines with similar long names.
+50. `test_duplicate_road_vertices_filtered`: Automatically filters out accidental consecutive duplicate/double-click vertices ($< 0.01\text{ m}$) in road alignments.
+51. `test_point_source_missing_stack_params_fail_pre_run`: Halts pre-run validation when point stack release height, temperature, velocity, or diameter are omitted.
+52. `test_subprocess_cancel_kills_process`: Verifies `proc.kill()` cleanly terminates running subprocess upon cancellation without orphans.
+53. `test_real_epa_aermod_end_to_end_run`: Executes real compiled US EPA AERMOD binary on complete multi-source inventory and weather data, verifying `AERMOD FINISHES SUCCESSFULLY` and contour generation.
 
 ---
 

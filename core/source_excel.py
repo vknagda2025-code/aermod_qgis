@@ -74,14 +74,21 @@ def _parse_vertices(val: Any, min_points: int = 2) -> Optional[List[Tuple[float,
     Returns None if text cannot be parsed into at least min_points valid coordinate pairs.
     Never invents fallback dummy coordinates at (0, 0).
     """
+    if val is None or is_blank_or_null(val):
+        return None
+
     if isinstance(val, (list, tuple)):
         pts = []
         for p in val:
+            if not isinstance(p, (list, tuple)) or len(p) < 2:
+                raise ValueError(f"Invalid coordinate item '{p}': expected (x, y) coordinate pair.")
             try:
                 pts.append((float(p[0]), float(p[1])))
-            except (ValueError, TypeError, IndexError):
-                return None
-        return pts if len(pts) >= min_points else None
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"Non-numeric coordinate in vertex list '{p}': {exc}") from exc
+        if len(pts) < min_points:
+            raise ValueError(f"Vertex list contains only {len(pts)} points; at least {min_points} are required.")
+        return pts
 
     text = str(val).strip()
     if not text or text.lower() in ("nan", "none", "null", "<null>"):
@@ -90,33 +97,42 @@ def _parse_vertices(val: Any, min_points: int = 2) -> Optional[List[Tuple[float,
     # 1. Check for WKT format: POLYGON((x y, x y, ...)) or LINESTRING(x y, x y, ...)
     geom_match = re.search(r"(?:POLYGON\s*\(\s*\(|LINESTRING\s*\()(.*?)\)+", text, re.IGNORECASE)
     if geom_match:
-        coord_pairs = geom_match.group(1).split(",")
+        coord_pairs = [p.strip() for p in geom_match.group(1).split(",") if p.strip()]
         pts = []
         for pair in coord_pairs:
-            parts = pair.strip().split()
-            if len(parts) >= 2:
-                try:
-                    pts.append((float(parts[0]), float(parts[1])))
-                except (ValueError, TypeError):
-                    pass
-        if len(pts) >= min_points:
-            return pts
+            parts = pair.split()
+            if len(parts) < 2:
+                raise ValueError(f"Incomplete coordinate pair '{pair}' in WKT geometry string.")
+            try:
+                pts.append((float(parts[0]), float(parts[1])))
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    f"Invalid non-numeric coordinate '{pair}' in geometry string (check for typos like letter 'O' instead of '0'): {exc}"
+                ) from exc
+        if len(pts) < min_points:
+            raise ValueError(f"Geometry has only {len(pts)} valid points, but at least {min_points} are required.")
+        return pts
 
     # 2. Semicolon or newline separated coordinates: x1,y1; x2,y2; ...
     pairs = [p.strip() for p in re.split(r"[;\n]", text) if p.strip()]
+    if not pairs:
+        return None
     pts = []
     for pair in pairs:
         coords = [c.strip() for c in re.split(r"[, ]+", pair) if c.strip()]
-        if len(coords) >= 2:
-            try:
-                pts.append((float(coords[0]), float(coords[1])))
-            except (ValueError, TypeError):
-                pass
+        if len(coords) < 2:
+            raise ValueError(f"Incomplete coordinate pair '{pair}' in vertex string.")
+        try:
+            pts.append((float(coords[0]), float(coords[1])))
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"Invalid non-numeric coordinate '{pair}' in vertex string (check for typos like letter 'O' instead of '0'): {exc}"
+            ) from exc
 
-    if len(pts) >= min_points:
-        return pts
+    if len(pts) < min_points:
+        raise ValueError(f"Vertex string contains only {len(pts)} points, but at least {min_points} are required.")
 
-    return None
+    return pts
 
 
 def export_sources_to_excel(
@@ -150,8 +166,20 @@ def export_sources_to_excel(
     with pd.ExcelWriter(out_file, engine="openpyxl") as writer:
         # 1. Project Info sheet
         df_info = pd.DataFrame({
-            "Property": ["Project CRS", "Description", "Template Version"],
-            "Value": [crs_val, "AERMOD Source Inventory Template", "1.1.0"],
+            "Property": [
+                "Project CRS",
+                "Description",
+                "Template Version",
+                "LINE Geometry Note",
+                "OPENPIT Geometry Note",
+            ],
+            "Value": [
+                crs_val,
+                "AERMOD Source Inventory Template",
+                "1.2.0",
+                "If 'vertices' is populated, it defines the full road geometry and takes precedence over x_start/x_end. Editing x_end alone has no effect on multi-point roads unless 'vertices' is also updated or cleared.",
+                "Custom polygon 'vertices' are preserved on reimport unless x_dimension or y_dimension are edited.",
+            ],
         })
         df_info.to_excel(writer, sheet_name="PROJECT_INFO", index=False)
 
@@ -162,13 +190,10 @@ def export_sources_to_excel(
 
             for item in raw_items:
                 row = dict(item)
-                if stype in ("AREAPOLY", "LINE") and "vertices" in row:
+                if stype in ("AREAPOLY", "LINE", "OPENPIT") and "vertices" in row:
                     verts = row["vertices"]
                     if isinstance(verts, (list, tuple)):
                         row["vertices"] = "; ".join(f"{v[0]:.2f},{v[1]:.2f}" for v in verts)
-                elif stype == "OPENPIT" and "vertices" in row:
-                    # Omit vertices for OPENPIT so that x_dimension/y_dimension edits take direct effect
-                    row.pop("vertices", None)
                 rows.append(row)
 
             if not rows and include_samples_if_empty:
@@ -323,7 +348,12 @@ def import_sources_from_excel(
 
             elif target_stype == "LINE":
                 raw_verts = cleaned_row.get("vertices", "")
-                verts = _parse_vertices(raw_verts, min_points=2) if not is_blank_or_null(raw_verts) else None
+                verts = None
+                if not is_blank_or_null(raw_verts):
+                    try:
+                        verts = _parse_vertices(raw_verts, min_points=2)
+                    except ValueError as exc:
+                        raise ValueError(f"Sheet '{matching_sheet}' Row {idx+2}: Invalid 'vertices' for LINE source '{raw_sid}': {exc}") from exc
                 if verts and len(verts) >= 2:
                     attrs["vertices"] = verts
                     attrs["x_start"] = verts[0][0]
@@ -358,7 +388,15 @@ def import_sources_from_excel(
 
             elif target_stype == "AREAPOLY":
                 raw_verts = cleaned_row.get("vertices", "")
-                verts = _parse_vertices(raw_verts, min_points=3) if not is_blank_or_null(raw_verts) else None
+                if is_blank_or_null(raw_verts):
+                    raise ValueError(
+                        f"Sheet '{matching_sheet}' Row {idx+2}: AREAPOLY source '{raw_sid}' has missing or incomplete 'vertices'. "
+                        f"At least 3 valid polygon corner coordinates (x1,y1; x2,y2; x3,y3) are required."
+                    )
+                try:
+                    verts = _parse_vertices(raw_verts, min_points=3)
+                except ValueError as exc:
+                    raise ValueError(f"Sheet '{matching_sheet}' Row {idx+2}: Invalid 'vertices' for AREAPOLY source '{raw_sid}': {exc}") from exc
                 if not verts or len(verts) < 3:
                     raise ValueError(
                         f"Sheet '{matching_sheet}' Row {idx+2}: AREAPOLY source '{raw_sid}' has missing or incomplete 'vertices'. "
@@ -373,17 +411,50 @@ def import_sources_from_excel(
                 raw_x = cleaned_row.get("x", cleaned_row.get("easting"))
                 raw_y = cleaned_row.get("y", cleaned_row.get("northing"))
                 raw_verts = cleaned_row.get("vertices", "")
-                verts = _parse_vertices(raw_verts, min_points=3) if not is_blank_or_null(raw_verts) else None
+                verts = None
+                if not is_blank_or_null(raw_verts):
+                    try:
+                        verts = _parse_vertices(raw_verts, min_points=3)
+                    except ValueError as exc:
+                        raise ValueError(f"Sheet '{matching_sheet}' Row {idx+2}: Invalid 'vertices' for OPENPIT source '{raw_sid}': {exc}") from exc
+
+                raw_x_dim = cleaned_row.get("x_dimension", cleaned_row.get("x_dim"))
+                raw_y_dim = cleaned_row.get("y_dimension", cleaned_row.get("y_dim"))
+                user_x_dim = None
+                user_y_dim = None
+                if not is_blank_or_null(raw_x_dim):
+                    try:
+                        user_x_dim = max(1.0, float(raw_x_dim))
+                    except (ValueError, TypeError) as exc:
+                        raise ValueError(f"Sheet '{matching_sheet}' Row {idx+2}: Non-numeric 'x_dimension' for OPENPIT source '{raw_sid}'.") from exc
+                if not is_blank_or_null(raw_y_dim):
+                    try:
+                        user_y_dim = max(1.0, float(raw_y_dim))
+                    except (ValueError, TypeError) as exc:
+                        raise ValueError(f"Sheet '{matching_sheet}' Row {idx+2}: Non-numeric 'y_dimension' for OPENPIT source '{raw_sid}'.") from exc
+
+                dims_edited = False
                 if verts and len(verts) >= 3:
                     if len(verts) > 3 and verts[0] == verts[-1]:
                         verts = verts[:-1]
                     attrs["vertices"] = verts
                     xs = [p[0] for p in verts]
                     ys = [p[1] for p in verts]
-                    attrs["x"] = float((min(xs) + max(xs)) / 2.0)
-                    attrs["y"] = float((min(ys) + max(ys)) / 2.0)
-                    attrs["x_dimension"] = max(10.0, float(max(xs) - min(xs)))
-                    attrs["y_dimension"] = max(10.0, float(max(ys) - min(ys)))
+                    calc_x = float((min(xs) + max(xs)) / 2.0)
+                    calc_y = float((min(ys) + max(ys)) / 2.0)
+                    calc_x_dim = max(10.0, float(max(xs) - min(xs)))
+                    calc_y_dim = max(10.0, float(max(ys) - min(ys)))
+
+                    if user_x_dim is not None and abs(user_x_dim - calc_x_dim) > 0.5:
+                        dims_edited = True
+                    if user_y_dim is not None and abs(user_y_dim - calc_y_dim) > 0.5:
+                        dims_edited = True
+
+                    attrs["x"] = float(raw_x) if (not is_blank_or_null(raw_x)) else calc_x
+                    attrs["y"] = float(raw_y) if (not is_blank_or_null(raw_y)) else calc_y
+                    attrs["x_dimension"] = user_x_dim if (user_x_dim is not None) else calc_x_dim
+                    attrs["y_dimension"] = user_y_dim if (user_y_dim is not None) else calc_y_dim
+                    attrs["_dimensions_edited"] = dims_edited
                 elif not is_blank_or_null(raw_x) and not is_blank_or_null(raw_y):
                     try:
                         attrs["x"] = float(raw_x)
@@ -392,29 +463,18 @@ def import_sources_from_excel(
                         raise ValueError(
                             f"Sheet '{matching_sheet}' Row {idx+2}: Non-numeric coordinates for OPENPIT source '{raw_sid}'."
                         ) from exc
+                    if user_x_dim is None:
+                        raise ValueError(f"Sheet '{matching_sheet}' Row {idx+2}: Missing 'x_dimension' for OPENPIT source '{raw_sid}'.")
+                    if user_y_dim is None:
+                        raise ValueError(f"Sheet '{matching_sheet}' Row {idx+2}: Missing 'y_dimension' for OPENPIT source '{raw_sid}'.")
+                    attrs["x_dimension"] = user_x_dim
+                    attrs["y_dimension"] = user_y_dim
+                    attrs["_dimensions_edited"] = True
                 else:
                     raise ValueError(
                         f"Sheet '{matching_sheet}' Row {idx+2}: Missing coordinates for OPENPIT source '{raw_sid}'. "
                         f"Provide center 'x' and 'y' (or easting/northing) or polygon 'vertices'."
                     )
-
-                raw_x_dim = cleaned_row.get("x_dimension", cleaned_row.get("x_dim"))
-                raw_y_dim = cleaned_row.get("y_dimension", cleaned_row.get("y_dim"))
-                if not is_blank_or_null(raw_x_dim):
-                    try:
-                        attrs["x_dimension"] = max(1.0, float(raw_x_dim))
-                    except (ValueError, TypeError) as exc:
-                        raise ValueError(f"Sheet '{matching_sheet}' Row {idx+2}: Non-numeric 'x_dimension' for OPENPIT source '{raw_sid}'.") from exc
-                elif "x_dimension" not in attrs:
-                    raise ValueError(f"Sheet '{matching_sheet}' Row {idx+2}: Missing 'x_dimension' for OPENPIT source '{raw_sid}'.")
-
-                if not is_blank_or_null(raw_y_dim):
-                    try:
-                        attrs["y_dimension"] = max(1.0, float(raw_y_dim))
-                    except (ValueError, TypeError) as exc:
-                        raise ValueError(f"Sheet '{matching_sheet}' Row {idx+2}: Non-numeric 'y_dimension' for OPENPIT source '{raw_sid}'.") from exc
-                elif "y_dimension" not in attrs:
-                    raise ValueError(f"Sheet '{matching_sheet}' Row {idx+2}: Missing 'y_dimension' for OPENPIT source '{raw_sid}'.")
 
                 result["OPENPIT"].append(attrs)
 
