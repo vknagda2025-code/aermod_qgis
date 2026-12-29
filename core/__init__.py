@@ -39,6 +39,15 @@ from .aermod_runner import (
     stop_all_runs,
 )
 
+from .terrain_prep import (
+    check_non_rectangular_openpits,
+    extract_utm_zone_and_datum,
+    find_aermap_executable,
+    inspect_and_validate_dem,
+    prepare_dem_with_gdal,
+    run_aermap_for_project,
+)
+
 __all__ = [
     "SCHEMAS",
     "SOURCE_TYPES",
@@ -64,4 +73,10 @@ __all__ = [
     "validate_aermod_pre_run",
     "parse_plotfile_to_csv_and_geojson",
     "stop_all_runs",
+    "check_non_rectangular_openpits",
+    "extract_utm_zone_and_datum",
+    "find_aermap_executable",
+    "inspect_and_validate_dem",
+    "prepare_dem_with_gdal",
+    "run_aermap_for_project",
 ]

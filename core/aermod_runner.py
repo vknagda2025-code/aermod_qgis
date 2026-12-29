@@ -55,6 +55,14 @@ from pyaermod.runner import (
 )
 
 from .schema import get_effective_emission_rate, validate_attributes
+from .terrain_prep import (
+    apply_base_elev_choices,
+    check_non_rectangular_openpits,
+    collect_user_base_elevs,
+    extract_utm_zone_and_datum,
+    find_aermap_executable,
+    run_aermap_for_project,
+)
 
 
 def _extract_crs_name(sources_data: Any) -> str:
@@ -1269,16 +1277,21 @@ def run_aermod_pipeline(
     cancel_event: Optional[threading.Event] = None,
     on_run_started: Optional[Callable[[AERMODRun], None]] = None,
     on_progress: Optional[Callable[[Any], None]] = None,
+    base_elev_choices: Optional[Union[str, Dict[str, str]]] = None,
+    dem_margin_m: float = 0.0,
+    nad_grids_dir: Optional[str] = None,
+    confirm_openpit_rectangles: bool = True,
 ) -> Dict[str, Any]:
-    """Execute AERMOD via pyaermod.runner.AERMODRunner in a fresh empty run subfolder.
+    """Execute AERMAP (when ELEVATED) and AERMOD via pyaermod in a fresh empty subfolder.
 
     Rules enforced:
     - Never falls back silently to FLAT terrain when a DEM is given or ELEVATED
-      terrain is requested (AERMAP preprocessing is wired in Phase 2).
+      terrain is requested.
+    - Extracts UTM zone and datum strictly from project CRS (stops if not UTM).
+    - Builds AERMODProject once and passes that same object to AERMAP.
     - Never deletes existing user files; each run uses a brand-new subfolder.
     - Reads start year and station IDs from .sfc via read_surface_period.
-    - Judges success solely from AERMODRunResult.success (checks exit code 0,
-      completion banner, and fatal error count).
+    - Judges success solely from AERMAPRunResult / AERMODRunResult.success.
     - Reads .PLT outputs via pyaermod.aermod_outputs.read_plotfile.
     """
     if isinstance(pollutant, (list, tuple)):
@@ -1300,6 +1313,10 @@ def run_aermod_pipeline(
                 cancel_event=cancel_event,
                 on_run_started=on_run_started,
                 on_progress=on_progress,
+                base_elev_choices=base_elev_choices,
+                dem_margin_m=dem_margin_m,
+                nad_grids_dir=nad_grids_dir,
+                confirm_openpit_rectangles=confirm_openpit_rectangles,
             )
         elif len(pollutant) == 1:
             pollutant = pollutant[0]
@@ -1340,25 +1357,75 @@ def run_aermod_pipeline(
             pre_run_validation_failed=True,
         )
 
-    # 2. Strict terrain check (no silent fallback to FLAT)
-    if dem_path:
-        errors.append(
-            "DEM was supplied, but AERMAP terrain preprocessing is not wired into this runner yet (Phase 2). "
-            "Refusing to fall back silently to FLAT terrain."
-        )
+    # Check non-rectangular OPENPIT polygons
+    non_rect_pits = check_non_rectangular_openpits(sources_geojson_dict)
+    if non_rect_pits:
+        for pit in non_rect_pits:
+            warnings.append(
+                f"OPENPIT '{pit['source_id']}' is not an axis-aligned rectangle; AERMOD will model "
+                f"rectangle SW=({pit['modeled_x_sw']:.1f}, {pit['modeled_y_sw']:.1f}), "
+                f"size={pit['modeled_x_dimension']:.1f} x {pit['modeled_y_dimension']:.1f} m."
+            )
+        if not confirm_openpit_rectangles:
+            errors.append(
+                "One or more OPENPIT polygons are not rectangles. Please confirm the modeled bounding rectangle(s)."
+            )
+            return _base_result(
+                base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+                needs_openpit_confirmation=True,
+                openpit_confirmations=non_rect_pits,
+            )
+
+    # 2. Strict terrain & AERMAP checks (no silent fallback to FLAT)
+    aermap_bin: Optional[Path] = None
+    crs_name = _extract_crs_name(sources_geojson_dict)
+    if terrain_clean == "FLAT":
+        if dem_path:
+            errors.append(
+                "A DEM was supplied while terrain_type='FLAT'. Switch to terrain_type='ELEVATED' "
+                "or remove the DEM path to avoid ambiguity."
+            )
+            return _base_result(
+                base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            )
+        warnings.append("Terrain mode: FLAT (explicitly selected by user; receptor elevations are 0 m).")
+    elif terrain_clean == "ELEVATED":
+        if not dem_path:
+            errors.append(
+                "Terrain mode 'ELEVATED' requires a DEM GeoTIFF for AERMAP. "
+                "Select a DEM or explicitly choose 'FLAT' terrain."
+            )
+            return _base_result(
+                base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            )
+        dem_file = Path(dem_path).resolve()
+        if not dem_file.is_file():
+            errors.append(f"DEM file not found: {dem_path}")
+            return _base_result(
+                base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            )
+        # Validate UTM CRS before creating run subfolder
+        try:
+            extract_utm_zone_and_datum(crs_name)
+        except ValueError as exc:
+            errors.append(str(exc))
+            return _base_result(
+                base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            )
+        aermap_bin = find_aermap_executable(bin_dir)
+        if aermap_bin is None:
+            errors.append(
+                f"US EPA 'aermap.exe' (or 'aermap') not found in selected folder '{Path(bin_dir).resolve()}'. "
+                f"Refusing to fall back silently to FLAT terrain."
+            )
+            return _base_result(
+                base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            )
+    else:
+        errors.append(f"Unsupported terrain_type '{terrain_clean}'; choose 'ELEVATED' or 'FLAT'.")
         return _base_result(
             base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
         )
-    if terrain_clean != "FLAT":
-        errors.append(
-            f"Terrain mode '{terrain_clean}' requires AERMAP preprocessing and a valid DEM (Phase 2). "
-            f"Refusing to fall back silently to FLAT terrain; explicitly pass terrain_type='FLAT' "
-            f"only if flat terrain is intended."
-        )
-        return _base_result(
-            base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
-        )
-    warnings.append("Terrain mode: FLAT (explicitly selected by user; receptor elevations are 0 m).")
 
     # 3. Locate aermod executable strictly in user-selected bin_dir
     aermod_bin = find_aermod_executable(bin_dir)
@@ -1382,7 +1449,7 @@ def run_aermod_pipeline(
     shutil.copy2(sfc_file, dest_sfc)
     shutil.copy2(pfl_file, dest_pfl)
 
-    # 5. Read surface file period via pyaermod and build AERMODProject + aermod.inp
+    # 5. Build AERMODProject ONCE (shared by AERMAP and AERMOD)
     inp_path = run_dir / "aermod.inp"
     try:
         project = build_aermod_project(
@@ -1397,11 +1464,73 @@ def run_aermod_pipeline(
             regulatory_default=regulatory_default,
             sfc_path_for_period=dest_sfc,
         )
-        inp_path.write_text(project.to_aermod_input(), encoding="utf-8")
     except Exception as exc:
-        errors.append(f"Failed to generate aermod.inp: {exc}")
+        errors.append(f"Failed to build AERMODProject: {exc}")
         return _base_result(
             run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+        )
+
+    # 5b. Run AERMAP when ELEVATED, updating the SAME AERMODProject in place
+    aermap_summary: Optional[Dict[str, Any]] = None
+    dem_info: Optional[Dict[str, Any]] = None
+    if terrain_clean == "ELEVATED":
+        assert aermap_bin is not None and dem_path is not None
+        user_elevs = collect_user_base_elevs(sources_geojson_dict)
+        try:
+            aermap_res = run_aermap_for_project(
+                project=project,
+                dem_path=dem_path,
+                aermap_exe=aermap_bin,
+                run_dir=run_dir,
+                crs_name=crs_name,
+                user_base_elevs=user_elevs,
+                margin_m=dem_margin_m,
+                nad_grids_dir=nad_grids_dir,
+                timeout=int(timeout_seconds),
+            )
+        except Exception as exc:
+            errors.append(f"AERMAP preprocessing failed: {exc}")
+            return _base_result(
+                run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            )
+
+        warnings.extend(aermap_res.get("warnings", []))
+        dem_info = aermap_res.get("dem_info")
+        aermap_summary = aermap_res.get("aermap_result")
+        if not aermap_res.get("ok"):
+            errors.extend(aermap_res.get("errors", []))
+            return _base_result(
+                run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+                dem_info=dem_info,
+                aermap_result=aermap_summary,
+                aermap_inp=aermap_res.get("aermap_inp"),
+            )
+
+        conflicts = aermap_res.get("base_elev_conflicts", [])
+        if conflicts:
+            if base_elev_choices is None:
+                errors.append(
+                    "One or more source base_elev values differ from AERMAP elevations. "
+                    "Choose whether to use AERMAP elevations or keep user-typed values."
+                )
+                return _base_result(
+                    run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+                    needs_base_elev_choice=True,
+                    base_elev_conflicts=conflicts,
+                    dem_info=dem_info,
+                    aermap_result=aermap_summary,
+                    aermap_inp=aermap_res.get("aermap_inp"),
+                )
+            apply_base_elev_choices(project, conflicts, base_elev_choices)
+
+    try:
+        inp_path.write_text(project.to_aermod_input(), encoding="utf-8")
+    except Exception as exc:
+        errors.append(f"Failed to write aermod.inp: {exc}")
+        return _base_result(
+            run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            dem_info=dem_info,
+            aermap_result=aermap_summary,
         )
 
     # 6. Check pre-cancel before launching binary
@@ -1533,6 +1662,8 @@ def run_aermod_pipeline(
         out_file=run_result.output_file or str(run_dir / "aermod.out"),
         group_results=group_results,
         aermod_result=aermod_summary,
+        dem_info=dem_info,
+        aermap_result=aermap_summary,
     )
 
 
@@ -1553,6 +1684,10 @@ def run_multi_pollutant_pipeline(
     cancel_event: Optional[threading.Event] = None,
     on_run_started: Optional[Callable[[AERMODRun], None]] = None,
     on_progress: Optional[Callable[[Any], None]] = None,
+    base_elev_choices: Optional[Union[str, Dict[str, str]]] = None,
+    dem_margin_m: float = 0.0,
+    nad_grids_dir: Optional[str] = None,
+    confirm_openpit_rectangles: bool = True,
 ) -> Dict[str, Any]:
     """Execute multi-pollutant runs in batch, each in its own fresh subfolder."""
     base_out = Path(output_dir).resolve()
@@ -1591,6 +1726,10 @@ def run_multi_pollutant_pipeline(
             cancel_event=cancel_event,
             on_run_started=on_run_started,
             on_progress=on_progress,
+            base_elev_choices=base_elev_choices,
+            dem_margin_m=dem_margin_m,
+            nad_grids_dir=nad_grids_dir,
+            confirm_openpit_rectangles=confirm_openpit_rectangles,
         )
         runs[pol] = res
         for w in res.get("warnings", []):

@@ -783,36 +783,44 @@ def test_pollutant_specific_emission_rates():
 
 
 def test_dem_fallback_to_flat_when_aermap_absent(tmp_path: Path):
-    """Rule 2.4: Passing a DEM or ELEVATED terrain without AERMAP must stop (no silent FLAT fallback)."""
+    """Rule 2.4: ELEVATED terrain without DEM/AERMAP/UTM stops (never falls back silently to FLAT)."""
     sfc_dummy = _write_synthetic_sfc(tmp_path / "test.sfc", 2024)
     pfl_dummy = tmp_path / "test.pfl"
     dem_dummy = tmp_path / "dem.tif"
     pfl_dummy.write_text("DUMMY PFL")
     dem_dummy.write_text("DUMMY DEM")
 
-    res_dem = run_aermod_pipeline(
-        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
-        sfc_path=sfc_dummy,
-        pfl_path=pfl_dummy,
-        dem_path=dem_dummy,
-        output_dir=tmp_path / "elev_run",
-        bin_dir=tmp_path / "no_bin",
-        terrain_type="ELEVATED",
-    )
-    assert res_dem["ok"] is False
-    assert any("refusing to fall back silently" in e.lower() for e in res_dem["errors"])
+    utm_sources = {
+        "crs": "EPSG:32644",
+        "POINT": [{"source_id": "P1", "x": 500000.0, "y": 2300000.0, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}],
+    }
 
-    res_no_dem_elev = run_aermod_pipeline(
-        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
-        sfc_path=sfc_dummy,
-        pfl_path=pfl_dummy,
-        dem_path=None,
-        output_dir=tmp_path / "elev_run2",
-        bin_dir=tmp_path / "no_bin",
+    # 1. ELEVATED + DEM + missing aermap.exe -> refuses silent fallback
+    res_no_aermap = run_aermod_pipeline(
+        sources_geojson_dict=utm_sources, sfc_path=sfc_dummy, pfl_path=pfl_dummy,
+        dem_path=dem_dummy, output_dir=tmp_path / "elev_run1", bin_dir=tmp_path / "no_bin",
         terrain_type="ELEVATED",
     )
-    assert res_no_dem_elev["ok"] is False
-    assert any("refusing to fall back silently" in e.lower() for e in res_no_dem_elev["errors"])
+    assert res_no_aermap["ok"] is False
+    assert any("aermap" in e.lower() and "refusing to fall back" in e.lower() for e in res_no_aermap["errors"])
+
+    # 2. ELEVATED + no DEM -> refuses
+    res_no_dem = run_aermod_pipeline(
+        sources_geojson_dict=utm_sources, sfc_path=sfc_dummy, pfl_path=pfl_dummy,
+        dem_path=None, output_dir=tmp_path / "elev_run2", bin_dir=tmp_path / "no_bin",
+        terrain_type="ELEVATED",
+    )
+    assert res_no_dem["ok"] is False
+    assert any("requires a dem" in e.lower() for e in res_no_dem["errors"])
+
+    # 3. FLAT + DEM -> stops to avoid ambiguity
+    res_flat_dem = run_aermod_pipeline(
+        sources_geojson_dict=utm_sources, sfc_path=sfc_dummy, pfl_path=pfl_dummy,
+        dem_path=dem_dummy, output_dir=tmp_path / "flat_dem", bin_dir=tmp_path / "no_bin",
+        terrain_type="FLAT",
+    )
+    assert res_flat_dem["ok"] is False
+    assert any("ambiguity" in e.lower() for e in res_flat_dem["errors"])
 
 def test_false_success_prevention(tmp_path: Path):
     """Verify AERMOD exiting with code 0 after a fatal error is treated as FAILED via pyaermod."""
@@ -2097,3 +2105,186 @@ def test_build_aermod_project_uses_read_surface_period(tmp_path: Path):
     )
     assert proj.meteorology.data_start_year == 2022
     assert proj.control.regulatory_default is True
+
+
+# =============================================================================
+# Phase 2: AERMAP & Terrain Preparation Tests
+# =============================================================================
+def test_extract_utm_zone_and_datum():
+    """2.1: Strictly extract UTM zone and datum; stop on non-UTM / geographic / Southern Hemisphere."""
+    from aermod_qgis.core.terrain_prep import extract_utm_zone_and_datum
+
+    assert extract_utm_zone_and_datum("EPSG:32644") == (44, "WGS84")
+    assert extract_utm_zone_and_datum("EPSG:32643") == (43, "WGS84")
+    assert extract_utm_zone_and_datum("EPSG:26916") == (16, "NAD83")
+
+    for bad_crs in ("", "EPSG:4326", "EPSG:3857", "EPSG:2263", "EPSG:32744"):
+        with pytest.raises(ValueError):
+            extract_utm_zone_and_datum(bad_crs)
+
+
+def test_check_non_rectangular_openpits(tmp_path: Path):
+    """Section 6: Detect non-rectangular OPENPIT polygons and require confirmation."""
+    from aermod_qgis.core.terrain_prep import check_non_rectangular_openpits
+
+    rect_sources = {
+        "OPENPIT": [{
+            "source_id": "RECT_PIT",
+            "vertices": [(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)],
+        }]
+    }
+    assert check_non_rectangular_openpits(rect_sources) == []
+
+    diamond_sources = {
+        "crs": "EPSG:32644",
+        "OPENPIT": [{
+            "source_id": "DIAM_PIT",
+            "emis_rate": 2.0,
+            "release_h": 0.0,
+            "pit_depth": 15.0,
+            "vertices": [(500000.0, 2300000.0), (500100.0, 2300100.0), (500000.0, 2300200.0), (499900.0, 2300100.0)],
+        }],
+    }
+    non_rect = check_non_rectangular_openpits(diamond_sources)
+    assert len(non_rect) == 1
+    assert non_rect[0]["source_id"] == "DIAM_PIT"
+    assert non_rect[0]["modeled_x_sw"] == 499900.0
+    assert non_rect[0]["modeled_x_dimension"] == 200.0
+
+    sfc_dummy = _write_synthetic_sfc(tmp_path / "site.sfc", 2024)
+    pfl_dummy = tmp_path / "site.pfl"
+    pfl_dummy.write_text("DUMMY PFL")
+    res = run_aermod_pipeline(
+        sources_geojson_dict=diamond_sources, sfc_path=sfc_dummy, pfl_path=pfl_dummy,
+        dem_path=None, output_dir=tmp_path / "pit_confirm", bin_dir=tmp_path / "no_bin",
+        terrain_type="FLAT", confirm_openpit_rectangles=False,
+    )
+    assert res["ok"] is False
+    assert res.get("needs_openpit_confirmation") is True
+    assert len(res["openpit_confirmations"]) == 1
+
+
+def test_base_elev_conflict_detection_and_choice():
+    """2.4: Detect conflicts between user base_elev and AERMAP base_elevation and apply choice."""
+    from aermod_qgis.core.terrain_prep import (
+        apply_base_elev_choices,
+        detect_base_elev_conflicts,
+    )
+
+    proj = build_aermod_project(
+        sources_data={"POINT": [{"source_id": "S1", "x": 500000.0, "y": 2300000.0, "emis_rate": 1.0, "release_h": 30.0, "temp_k": 400.0, "exit_vel": 12.0, "diam_m": 1.5, "base_elev": 100.0}]},
+        sfc_filename="site.sfc", pfl_filename="site.pfl", pollutant="PM10", start_year=2024,
+    )
+    proj.sources.sources[0].base_elevation = 142.5  # Simulated AERMAP result
+    conflicts = detect_base_elev_conflicts(proj, {"S1": 100.0})
+    assert len(conflicts) == 1
+    assert conflicts[0]["user_base_elev"] == 100.0
+    assert conflicts[0]["aermap_base_elev"] == 142.5
+
+    apply_base_elev_choices(proj, conflicts, "user")
+    assert proj.sources.sources[0].base_elevation == 100.0
+    apply_base_elev_choices(proj, conflicts, "aermap")
+    assert proj.sources.sources[0].base_elevation == 142.5
+
+
+def test_aermap_project_uses_relative_dem_and_no_buffer(tmp_path: Path, monkeypatch):
+    """2.3: Verify run_aermap_for_project uses relative DEM filename, no DOMAINXY, and EPSG:32644 (44, WGS84=3)."""
+    import os, sys
+    import aermod_qgis.core.terrain_prep as tp_mod
+
+    if os.name == "nt":
+        pytest.skip("Fake POSIX shebang script not applicable on Windows")
+
+    def fake_prep(src, dst):
+        Path(dst).write_text("SYNTHETIC UNCOMPRESSED DEM")
+        return Path(dst)
+
+    def fake_inspect(dem_p, bounds, margin_m=0.0, expected_datum=None):
+        return {
+            "path": str(dem_p), "extent": (490000.0, 2290000.0, 510000.0, 2310000.0),
+            "resolution": (30.0, 30.0), "datum": "WGS84", "vertical_unit": "metre",
+            "void_count": 0, "covers_project": True,
+            "warnings": ["SRTM warning"], "errors": [],
+        }
+
+    monkeypatch.setattr(tp_mod, "prepare_dem_with_gdal", fake_prep)
+    monkeypatch.setattr(tp_mod, "inspect_and_validate_dem", fake_inspect)
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_py = tmp_path / "fake_aermap.py"
+    fake_script = r"""import pathlib
+pathlib.Path("aermap.out").write_text(
+    " *** Message Summary For AERMAP Execution ***\n"
+    " A Total of     0 Fatal Error Message(s)\n"
+    " *** AERMAP Finishes Successfully ***\n",
+    encoding="latin-1",
+)
+pathlib.Path("aermap_sources.out").write_text(
+    "* AERMAP SYNTHETIC SOURCE OUTPUT\n"
+    "SO LOCATION  S1       POINT     500000.00   2300000.00   150.25\n",
+    encoding="latin-1",
+)
+pathlib.Path("aermap_receptors.out").write_text(
+    "* AERMAP SYNTHETIC RECEPTOR OUTPUT\n"
+    "RE ELEVUNIT METERS\n"
+    "RE GRIDCART GRID1 ELEV  1  155.00 156.00\n"
+    "RE GRIDCART GRID1 HILL  1  210.00 212.00\n",
+    encoding="latin-1",
+)
+"""
+    fake_py.write_text(fake_script, encoding="utf-8")
+    fake_exe = fake_bin / "aermap"
+    fake_exe.write_text(f"#!/bin/sh\nexec {sys.executable} {fake_py}\n", encoding="utf-8")
+    fake_exe.chmod(0o755)
+
+    proj = build_aermod_project(
+        sources_data={"crs": "EPSG:32644", "POINT": [{"source_id": "S1", "x": 500000.0, "y": 2300000.0, "emis_rate": 1.0, "release_h": 30.0, "temp_k": 400.0, "exit_vel": 12.0, "diam_m": 1.5, "base_elev": 100.0}]},
+        sfc_filename="site.sfc", pfl_filename="site.pfl", pollutant="PM10",
+        grid_spacing=1000.0, grid_radius=500.0, start_year=2024, terrain_type="ELEVATED",
+    )
+    dem_src = tmp_path / "orig_dem.tif"
+    dem_src.write_text("ORIGINAL DEM")
+    run_dir = tmp_path / "aermap_run"
+
+    res = tp_mod.run_aermap_for_project(
+        project=proj, dem_path=dem_src, aermap_exe=fake_exe,
+        run_dir=run_dir, crs_name="EPSG:32644", user_base_elevs={"S1": 100.0},
+    )
+    assert res["ok"] is True, res["errors"]
+    assert res["utm_zone"] == 44
+    assert res["datum"] == "WGS84"
+
+    inp_text = (run_dir / "aermap.inp").read_text(encoding="utf-8")
+    assert "DATAFILE  dem_aermap.tif" in inp_text
+    assert "DOMAINXY" not in inp_text
+    assert " 44 3" in inp_text
+    assert proj.sources.sources[0].base_elevation == pytest.approx(150.25)
+    assert len(res["base_elev_conflicts"]) == 1
+    assert res["base_elev_conflicts"][0]["aermap_base_elev"] == pytest.approx(150.25)
+
+def test_real_epa_aermap_run_skipped_without_epa_bin_dir():
+    """Real EPA AERMAP test must read EPA_BIN_DIR and skip when absent."""
+    import os
+    epa_bin_dir = os.environ.get("EPA_BIN_DIR", "").strip()
+    if not epa_bin_dir:
+        pytest.skip("EPA_BIN_DIR environment variable is not set")
+    from aermod_qgis.core.terrain_prep import find_aermap_executable
+    if find_aermap_executable(epa_bin_dir) is None:
+        pytest.skip(f"No aermap executable found in EPA_BIN_DIR={epa_bin_dir}")
+    pytest.skip("Real EPA AERMAP test case fixture not yet bundled (scheduled for Phase 4)")
+
+
+def test_prepare_dem_without_gdal_raises_clear_error(tmp_path: Path, monkeypatch):
+    """Ensure prepare_dem_with_gdal fails clearly without GDAL and never falls back to rasterio."""
+    import aermod_qgis.core.terrain_prep as tp_mod
+    import sys
+
+    src = tmp_path / "src.tif"
+    src.write_text("DATA")
+    monkeypatch.setitem(sys.modules, "osgeo", None)
+    monkeypatch.setitem(sys.modules, "osgeo.gdal", None)
+    monkeypatch.setattr(tp_mod.shutil, "which", lambda *_a, **_k: None)
+
+    with pytest.raises(RuntimeError, match="GDAL is not available"):
+        tp_mod.prepare_dem_with_gdal(src, tmp_path / "dst.tif")

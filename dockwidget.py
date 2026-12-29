@@ -553,7 +553,8 @@ class AermodDockWidget(QDockWidget):
         self.cmb_terrain_mode = QComboBox()
         self.cmb_terrain_mode.addItems(["ELEVATED", "FLAT"])
         self.cmb_terrain_mode.setToolTip(
-            "ELEVATED requires AERMAP and a DEM (Phase 2). Select FLAT only when flat terrain is intended."
+            "ELEVATED runs AERMAP using your DEM GeoTIFF (prepared as uncompressed striped copy via QGIS GDAL). "
+            "Select FLAT only when flat terrain is intended."
         )
         form_params.addRow("Terrain Mode:", self.cmb_terrain_mode)
 
@@ -705,6 +706,28 @@ class AermodDockWidget(QDockWidget):
             self.txt_run_log.append(f"Failed to export source layers: {exc}")
             sources_dict = {}
 
+        # Confirm modeled rectangle for any non-rectangular OPENPIT
+        from .core.terrain_prep import check_non_rectangular_openpits
+        non_rect_pits = check_non_rectangular_openpits(sources_dict)
+        if non_rect_pits:
+            details = "\n".join(
+                f"  - {p['source_id']}: SW=({p['modeled_x_sw']:.1f}, {p['modeled_y_sw']:.1f}), "
+                f"{p['modeled_x_dimension']:.1f} x {p['modeled_y_dimension']:.1f} m"
+                for p in non_rect_pits
+            )
+            reply = QMessageBox.question(
+                self,
+                "Confirm OPENPIT Rectangle(s)",
+                "AERMOD models OPENPIT sources as axis-aligned rectangles.\n"
+                "The following non-rectangular pit(s) will be modeled as:\n\n"
+                f"{details}\n\nProceed with these rectangles?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                self.txt_run_log.append("Run cancelled: OPENPIT bounding rectangle(s) not confirmed.")
+                return
+
         # 2. Invoke core runner in background worker thread to prevent freezing QGIS
         terrain_mode = self.cmb_terrain_mode.currentText().strip().upper()
         run_kwargs = {
@@ -720,14 +743,22 @@ class AermodDockWidget(QDockWidget):
             "grid_radius": grid_radius,
             "terrain_type": terrain_mode,
             "regulatory_default": True,
+            "confirm_openpit_rectangles": True,
             "timeout_seconds": 3600,
         }
+        self._last_run_kwargs = dict(run_kwargs)
+        self._last_selected_pollutants = list(selected_pollutants)
+        self._last_avg_time = avg_time
 
+        self._launch_worker(run_kwargs, selected_pollutants, avg_time)
+
+    def _launch_worker(self, run_kwargs: Dict[str, Any], selected_pollutants: List[str], avg_time: str):
+        terrain_mode = run_kwargs.get("terrain_type", "ELEVATED")
         self.btn_run.setEnabled(False)
         self.btn_run.setText("Running AERMOD...")
         self.btn_cancel.setEnabled(True)
         self.txt_run_log.append(f"Terrain Mode: {terrain_mode} | DFAULT: enabled")
-        self.txt_run_log.append("Executing AERMOD pipeline in background worker...\n")
+        self.txt_run_log.append("Executing pipeline in background worker...\n")
 
         if HAS_GUI and hasattr(QThread, "start"):
             self._worker = AermodExecutionThread(run_kwargs)
@@ -780,6 +811,20 @@ class AermodDockWidget(QDockWidget):
         non_def = res.get("non_default_options") or []
         if non_def:
             self.txt_run_log.append(f"{indent}Non-default options: {', '.join(non_def)}")
+        dem_info = res.get("dem_info")
+        if dem_info:
+            self.txt_run_log.append(
+                f"{indent}DEM: extent={dem_info.get('extent')}, res={dem_info.get('resolution')}, "
+                f"datum={dem_info.get('datum')}, vertical_unit={dem_info.get('vertical_unit')}, "
+                f"voids={dem_info.get('void_count')}"
+            )
+        aermap_sum = res.get("aermap_result")
+        if aermap_sum:
+            self.txt_run_log.append(
+                f"{indent}AERMAP verdict: success={aermap_sum.get('success')}, "
+                f"banner={aermap_sum.get('finished_successfully')}, "
+                f"fatal={aermap_sum.get('fatal_count')}, warn={aermap_sum.get('warning_count')}"
+            )
         summary = res.get("aermod_result")
         if summary:
             self.txt_run_log.append(
@@ -790,6 +835,29 @@ class AermodDockWidget(QDockWidget):
                 f"info={summary.get('informational_count')}"
             )
 
+    def _prompt_base_elev_conflicts(self, conflicts: List[Dict[str, Any]]) -> bool:
+        lines = "\n".join(
+            f"  - {c['source_id']}: typed={c['user_base_elev']:.2f} m, "
+            f"AERMAP={c['aermap_base_elev']:.2f} m (diff={c['diff_m']:+.2f} m)"
+            for c in conflicts
+        )
+        reply = QMessageBox.question(
+            self,
+            "Base Elevation Conflict (User vs AERMAP)",
+            "Some sources have user-typed base_elev values that differ from AERMAP:\n\n"
+            f"{lines}\n\nClick YES to use AERMAP elevations, or NO to keep your typed base_elev values.",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.Yes,
+        )
+        if reply == QMessageBox.Cancel or not hasattr(self, "_last_run_kwargs"):
+            return False
+        choice = "aermap" if reply == QMessageBox.Yes else "user"
+        rerun_kwargs = dict(self._last_run_kwargs)
+        rerun_kwargs["base_elev_choices"] = choice
+        self.txt_run_log.append(f"\nRe-running with base_elev choice: {choice.upper()}")
+        self._launch_worker(rerun_kwargs, self._last_selected_pollutants, self._last_avg_time)
+        return True
+
     def _handle_pipeline_result(self, result: Dict[str, Any], selected_pollutants: List[str], avg_time: str):
         self.btn_run.setEnabled(True)
         self.btn_run.setText("Run AERMOD")
@@ -797,11 +865,14 @@ class AermodDockWidget(QDockWidget):
 
         # Check if multi-pollutant batch or single
         if "runs" in result:
+            batch_conflicts = None
             for pol, p_res in result["runs"].items():
                 self.txt_run_log.append(f"\n--- Pollutant: {pol} ---")
                 self._log_run_metadata(p_res, indent="  ")
                 for warn in p_res.get("warnings", []):
                     self.txt_run_log.append(f"  [WARNING] {warn}")
+                if p_res.get("needs_base_elev_choice") and batch_conflicts is None:
+                    batch_conflicts = p_res.get("base_elev_conflicts", [])
                 if p_res.get("ok"):
                     self.txt_run_log.append("  Status: SUCCESS")
                     for grp, grp_info in p_res.get("group_results", {}).items():
@@ -812,6 +883,9 @@ class AermodDockWidget(QDockWidget):
                     self.txt_run_log.append("  Status: FAILED")
                     for err in p_res.get("errors", []):
                         self.txt_run_log.append(f"  [ERROR] {err}")
+
+            if batch_conflicts and self._prompt_base_elev_conflicts(batch_conflicts):
+                return
 
             if result.get("ok"):
                 QMessageBox.information(
@@ -831,6 +905,10 @@ class AermodDockWidget(QDockWidget):
             self._log_run_metadata(result)
             for warn in result.get("warnings", []):
                 self.txt_run_log.append(f"[WARNING] {warn}")
+
+            if result.get("needs_base_elev_choice"):
+                if self._prompt_base_elev_conflicts(result.get("base_elev_conflicts", [])):
+                    return
 
             if not result.get("ok"):
                 self.txt_run_log.append("\n=== Simulation Incomplete / Errors Occurred ===")
