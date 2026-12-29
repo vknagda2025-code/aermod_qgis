@@ -28,12 +28,17 @@ from aermod_qgis.core.schema import (
     get_effective_emission_rate,
     is_blank_or_null,
 )
-from aermod_qgis.core.met_converter import (
-    excel_to_sfc_pfl,
-    validate_met_excel,
-    validate_and_clean_met_dataframe,
-    _interpolate_wind_direction,
+from aermod_qgis.core.aermet_workflow import (
+    ONSITE_MISSING_CODE,
     MetValidationError,
+    find_aermet_executable,
+    inspect_existing_met_files,
+    run_aermet_workflow,
+    validate_ist_gmt_offset,
+    validate_mmif_files,
+    validate_onsite_excel,
+    validate_surface_characteristics,
+    write_onsite_fixed_format,
 )
 from aermod_qgis.core.source_excel import (
     export_sources_to_excel,
@@ -126,157 +131,14 @@ def test_schema_attribute_validation():
 
 
 # =============================================================================
-# 2. Meteorological Converter Tests
+# 2. AERMET Workflow Tests (Routes A, B, C; legacy met_converter removed in Phase 3)
 # =============================================================================
-def test_excel_to_sfc_pfl_24hr_synthetic(tmp_path: Path):
-    """Create a synthetic 24-hr Excel file, convert to .sfc/.pfl, and verify records."""
-    dates = pd.date_range("2024-01-01 00:00:00", periods=24, freq="h")
-    # Synthetic weather dataset with variations, calms, and missing cloud cover
-    df = pd.DataFrame({
-        "datetime": dates,
-        "wd": [180.0 + 10.0 * i for i in range(24)],
-        "ws": [0.1 if i == 0 else 1.0 + 0.3 * i for i in range(24)],  # Row 0 tests calm wind speed clip
-        "temp_c": [10.0 + 8.0 * np.sin(np.pi * i / 24) for i in range(24)],
-        "rh": [85.0 - 15.0 * np.sin(np.pi * i / 24) for i in range(24)],
-        "cloud": [np.nan if i == 0 else 2.0 + 0.3 * i for i in range(24)],  # Row 0 tests missing cloud
-    })
-
-    xlsx_path = tmp_path / "met.xlsx"
-    df.to_excel(xlsx_path, index=False)
-
-    out_dir = tmp_path / "met_out"
-    sfc_path, pfl_path = excel_to_sfc_pfl(
-        xlsx_path=xlsx_path,
-        out_dir=out_dir,
-        lat=37.7749,
-        lon=-122.4194,
-        site_name="TESTSITE",
-    )
-
-    # 1. Assert both files exist
-    assert sfc_path.is_file(), f"Surface file was not created: {sfc_path}"
-    assert pfl_path.is_file(), f"Profile file was not created: {pfl_path}"
-
-    # 2. Read with pyaermod parser and verify exactly 24 data rows
-    sfc_parsed = read_surface_file(sfc_path)
-    pfl_parsed = read_profile_file(pfl_path)
-
-    sfc_df = sfc_parsed["data"]
-    pfl_df = pfl_parsed["data"]
-
-    assert len(sfc_df) == 24, f"Expected 24 SFC rows, got {len(sfc_df)}"
-    assert len(pfl_df) == 24, f"Expected 24 PFL rows, got {len(pfl_df)}"
-
-    # 3. Assert NO NaN values in either parsed dataset
-    assert sfc_df.isna().sum().sum() == 0, "SFC data contains unexpected NaN values"
-    assert pfl_df.isna().sum().sum() == 0, "PFL data contains unexpected NaN values"
-
-    # 4. Verify 1-24 hour convention
-    assert sfc_df["hour"].min() == 1
-    assert sfc_df["hour"].max() == 24
-    assert pfl_df["hour"].min() == 1
-    assert pfl_df["hour"].max() == 24
-
-    # 5. Verify calm wind speed preservation for native AERMOD calm-hour handling
-    assert pytest.approx(sfc_df.iloc[0]["wind_speed"], 0.01) == 0.1
-    assert pytest.approx(pfl_df.iloc[0]["wind_speed"], 0.01) == 0.1
-
-    # 6. Verify header coordinates
-    hdr = sfc_parsed["header"]
-    assert pytest.approx(hdr.latitude, 0.001) == 37.775
-    assert pytest.approx(hdr.longitude, 0.001) == -122.419
 
 
-def test_excel_to_sfc_pfl_missing_columns(tmp_path: Path):
-    """Verify that clear error messages are raised when required columns are missing."""
-    df_incomplete = pd.DataFrame({
-        "datetime": pd.date_range("2024-01-01", periods=5, freq="h"),
-        "temp_c": [20.0] * 5,
-    })
-    xlsx_path = tmp_path / "bad_met.xlsx"
-    df_incomplete.to_excel(xlsx_path, index=False)
-
-    with pytest.raises(ValueError) as excinfo:
-        excel_to_sfc_pfl(xlsx_path, tmp_path, 35.0, -120.0)
-    assert "Missing required meteorological column" in str(excinfo.value)
 
 
-def test_excel_to_sfc_pfl_absurd_data_points_to_exact_rows(tmp_path: Path):
-    """Verify that absurd or corrupted meteorological data raises MetValidationError and points to exact Excel row numbers."""
-    # Excel rows:
-    # Row 1: Header
-    # Row 2 (Index 0): Valid
-    # Row 3 (Index 1): Unparseable date 'CORRUPT_DATE'
-    # Row 4 (Index 2): Temperature 310 K (>180°C, Kelvin entered instead of Celsius)
-    # Row 5 (Index 3): Negative wind speed -4.5 m/s
-    df_absurd = pd.DataFrame({
-        "datetime": ["2024-01-01 01:00", "CORRUPT_DATE", "2024-01-01 03:00", "2024-01-01 04:00"],
-        "wd": [180.0, 200.0, 450.0, 90.0],
-        "ws": [2.5, 3.0, 15.0, -4.5],
-        "temp_c": [22.0, 24.0, 310.0, 20.0],
-        "rh": [60.0, 65.0, 150.0, 50.0],
-        "cloud": [2.0, 3.0, 1.0, 0.0],
-    })
-
-    xlsx_path = tmp_path / "absurd_met.xlsx"
-    df_absurd.to_excel(xlsx_path, index=False)
-
-    # 1. Test standalone audit function
-    report = validate_met_excel(xlsx_path)
-    assert report.is_valid is False
-    assert len(report.fatal_errors) >= 3
-
-    # Check exact Excel row pointers
-    fatal_rows = [f.excel_row for f in report.fatal_errors]
-    assert 3 in fatal_rows  # Row 3: CORRUPT_DATE
-    assert 4 in fatal_rows  # Row 4: 310°C Kelvin
-    assert 5 in fatal_rows  # Row 5: -4.5 m/s negative ws
-
-    # Check that error descriptions are clear and informative
-    summary = report.summary_text()
-    assert "[Excel Row 3]" in summary
-    assert "[Excel Row 4]" in summary
-    assert "[Excel Row 5]" in summary
-    assert "Kelvin" in summary
-    assert "Negative wind speed" in summary
-
-    # 2. Test excel_to_sfc_pfl raises MetValidationError
-    with pytest.raises(MetValidationError) as excinfo:
-        excel_to_sfc_pfl(xlsx_path, tmp_path, lat=28.6139, lon=77.2090)
-
-    err = excinfo.value
-    assert hasattr(err, "report")
-    assert any(f.excel_row == 3 for f in err.errors)
-    assert any(f.excel_row == 4 for f in err.errors)
-    assert any(f.excel_row == 5 for f in err.errors)
 
 
-def test_excel_to_sfc_pfl_recovers_sentinels_and_calms(tmp_path: Path):
-    """Verify that isolated -999 sentinels and 'CALM' strings are auto-corrected with audit warnings."""
-    dates = pd.date_range("2024-01-01 00:00:00", periods=24, freq="h")
-    df_sentinels = pd.DataFrame({
-        "datetime": dates,
-        "wd": [180.0 if i != 2 else -999.0 for i in range(24)],  # Row 4 has -999
-        "ws": ["CALM" if i == 0 else (1.5 if i != 5 else -999.0) for i in range(24)],
-        "temp_c": [20.0 if i != 3 else -999.0 for i in range(24)],
-        "rh": [60.0 for _ in range(24)],
-        "cloud": [3.0 for _ in range(24)],
-    })
-
-    xlsx_path = tmp_path / "sentinels_met.xlsx"
-    df_sentinels.to_excel(xlsx_path, index=False)
-
-    out_dir = tmp_path / "recovered_out"
-    sfc_p, pfl_p = excel_to_sfc_pfl(xlsx_path, out_dir, lat=20.0, lon=78.0)
-
-    assert sfc_p.is_file()
-    assert pfl_p.is_file()
-
-    # Verify no NaN values remained after interpolation
-    parsed_sfc = read_surface_file(sfc_p)
-    assert parsed_sfc["data"].isna().sum().sum() == 0
-    # Calm was converted to 0.5
-    assert parsed_sfc["data"].iloc[0]["wind_speed"] >= 0.5
 
 
 # =============================================================================
@@ -879,70 +741,10 @@ def test_no_invented_sources_and_sample_rows_not_reimported(tmp_path: Path):
     assert len(imported["OPENPIT"]) == 0
 
 
-def test_vector_wind_direction_interpolation():
-    """Verify that vector wind direction interpolation wraps properly across 360/0 deg."""
-    # 350 deg and 10 deg midpoint across north must be 360/0 deg, NOT 180 deg
-    s = pd.Series([350.0, np.nan, 10.0])
-    interp = _interpolate_wind_direction(s, limit=1)
-    assert pytest.approx(interp.iloc[1], 0.1) == 360.0
 
 
-def test_cloud_cover_oktas_to_tenths(tmp_path: Path):
-    """Verify that cloud cover in oktas (0-8) scales so 8 oktas becomes 10 tenths,
-    and tenths (e.g. 7 tenths) are preserved as 7 tenths without false scaling."""
-    dates = pd.date_range("2024-01-01 00:00:00", periods=24, freq="h")
-
-    # 1. Column with explicit oktas header
-    df_oktas = pd.DataFrame({
-        "datetime": dates,
-        "wd": [180.0] * 24,
-        "ws": [3.0] * 24,
-        "temp_c": [20.0] * 24,
-        "rh": [60.0] * 24,
-        "cloud (oktas)": [8.0] * 24,  # 8 oktas = overcast
-    })
-    xlsx_oktas = tmp_path / "met_oktas.xlsx"
-    df_oktas.to_excel(xlsx_oktas, index=False)
-    sfc_path, _ = excel_to_sfc_pfl(xlsx_oktas, tmp_path / "met_out_oktas", lat=20.0, lon=78.0)
-    sfc_parsed = read_surface_file(sfc_path)
-    assert (sfc_parsed["data"]["ccvr"] == 10).all()
-
-    # 2. Column with 'cloud cover (tenths)' having value 7 tenths: must STAY 7 (not become 9!)
-    df_tenths = pd.DataFrame({
-        "datetime": dates,
-        "wd": [180.0] * 24,
-        "ws": [3.0] * 24,
-        "temp_c": [20.0] * 24,
-        "rh": [60.0] * 24,
-        "cloud cover (tenths)": [7.0] * 24,
-    })
-    xlsx_tenths = tmp_path / "met_tenths.xlsx"
-    df_tenths.to_excel(xlsx_tenths, index=False)
-    sfc_path_t, _ = excel_to_sfc_pfl(xlsx_tenths, tmp_path / "met_out_tenths", lat=20.0, lon=78.0)
-    sfc_parsed_t = read_surface_file(sfc_path_t)
-    assert (sfc_parsed_t["data"]["ccvr"] == 7).all()
 
 
-def test_dayfirst_date_parsing():
-    """Verify DD/MM/YYYY timestamps parse dayfirst correctly without confusion."""
-    df = pd.DataFrame({
-        "datetime": ["01/12/2025 01:00", "01/12/2025 02:00"],
-        "wd": [180.0, 190.0],
-        "ws": [3.0, 3.5],
-        "temp_c": [22.0, 21.5],
-        "rh": [60.0, 65.0],
-        "cloud": [5.0, 5.0],
-    })
-    clean_df, report = validate_and_clean_met_dataframe(
-        df,
-        matched_cols={"datetime": "datetime", "wd": "wd", "ws": "ws", "temp_c": "temp_c", "rh": "rh", "cloud": "cloud"},
-        dayfirst=True,
-    )
-    assert report.is_valid
-    d0 = clean_df["_clean_dt"][0]
-    assert d0.day == 1
-    assert d0.month == 12
-    assert d0.year == 2025
 
 
 def test_pipeline_does_not_delete_user_files(tmp_path: Path):
@@ -994,26 +796,6 @@ def test_pipeline_does_not_delete_user_files(tmp_path: Path):
     assert user_geojson.is_file(), "User GeoJSON was deleted during pipeline execution!"
 
 
-def test_iso_date_parsing_january_not_february():
-    """Verify ISO format 2025-01-02 parses as Jan 2, 2025 (not Feb 1) even with dayfirst=True."""
-    df = pd.DataFrame({
-        "datetime": ["2025-01-02 01:00", "2025-01-02 02:00"],
-        "wd": [180.0, 190.0],
-        "ws": [3.0, 3.5],
-        "temp_c": [22.0, 21.5],
-        "rh": [60.0, 65.0],
-        "cloud": [5.0, 5.0],
-    })
-    clean_df, report = validate_and_clean_met_dataframe(
-        df,
-        matched_cols={"datetime": "datetime", "wd": "wd", "ws": "ws", "temp_c": "temp_c", "rh": "rh", "cloud": "cloud"},
-        dayfirst=True,  # Default dayfirst=True must be overridden for ISO 4-digit year format
-    )
-    assert report.is_valid
-    d0 = clean_df["_clean_dt"][0]
-    assert d0.year == 2025
-    assert d0.month == 1, f"Expected January (month 1), got month {d0.month}"
-    assert d0.day == 2, f"Expected Day 2, got day {d0.day}"
 
 
 def test_blank_and_negative_emission_rates_fail_pre_run(tmp_path: Path):
@@ -1297,26 +1079,6 @@ def test_feet_crs_blocked_epsg2263(tmp_path: Path):
     assert any("metric" in e.lower() or "feet" in e.lower() or "foot" in e.lower() for e in errors)
 
 
-def test_iso_and_dot_date_formats():
-    """Verify 2025.01.02 and 20250102 parse as Jan 2, 2025 (not Feb 1) with dayfirst=True."""
-    df = pd.DataFrame({
-        "datetime": ["2025.01.02 01:00", "20250102 02:00"],
-        "wd": [180.0, 190.0],
-        "ws": [3.0, 3.5],
-        "temp_c": [22.0, 21.5],
-        "rh": [60.0, 65.0],
-        "cloud": [5.0, 5.0],
-    })
-    clean_df, report = validate_and_clean_met_dataframe(
-        df,
-        matched_cols={"datetime": "datetime", "wd": "wd", "ws": "ws", "temp_c": "temp_c", "rh": "rh", "cloud": "cloud"},
-        dayfirst=True,
-    )
-    assert report.is_valid
-    d0 = clean_df["_clean_dt"][0]
-    d1 = clean_df["_clean_dt"][1]
-    assert d0.year == 2025 and d0.month == 1 and d0.day == 2
-    assert d1.year == 2025 and d1.month == 1 and d1.day == 2
 
 
 def test_pre_run_check_validates_all_pollutants(tmp_path: Path):
@@ -1350,41 +1112,6 @@ def test_pre_run_check_validates_all_pollutants(tmp_path: Path):
     assert any("so2" in e.lower() for e in err_so2)
 
 
-def test_hour_24_date_shift_end_of_hour(tmp_path: Path):
-    """Verify that under 'end_of_hour' convention, midnight 00:00:00 is written as Hour 24 of the preceding day.
-
-    For example, 2025-12-02 00:00:00 becomes 2025-12-01 Hour 24, followed by 2025-12-02 01:00:00 as Day 2 Hour 1,
-    maintaining strict chronological 1..24 sequence for every day in AERMOD surface/profile files.
-    """
-    df = pd.DataFrame({
-        "datetime": ["2025-12-01 23:00:00", "2025-12-02 00:00:00", "2025-12-02 01:00:00"],
-        "wd": [180.0, 190.0, 200.0],
-        "ws": [3.0, 2.5, 3.2],
-        "temp_c": [20.0, 19.5, 19.0],
-        "rh": [60.0, 65.0, 70.0],
-        "cloud": [3.0, 4.0, 2.0],
-    })
-    xlsx_path = tmp_path / "midnight_shift.xlsx"
-    df.to_excel(xlsx_path, index=False)
-    out_dir = tmp_path / "met_out"
-    sfc_p, pfl_p = excel_to_sfc_pfl(
-        xlsx_path, out_dir, lat=20.0, lon=78.0, hour_convention="end_of_hour"
-    )
-    sfc_parsed = read_surface_file(sfc_p)
-    sfc_df = sfc_parsed["data"]
-    assert len(sfc_df) == 3
-
-    # Row 0: 2025-12-01 23:00 -> Year 25, Month 12, Day 1, Hour 23
-    r0 = sfc_df.iloc[0]
-    assert int(r0["year"]) == 25 and int(r0["month"]) == 12 and int(r0["day"]) == 1 and int(r0["hour"]) == 23
-
-    # Row 1: 2025-12-02 00:00 -> Year 25, Month 12, Day 1, Hour 24 (shifted back 1 day!)
-    r1 = sfc_df.iloc[1]
-    assert int(r1["year"]) == 25 and int(r1["month"]) == 12 and int(r1["day"]) == 1 and int(r1["hour"]) == 24
-
-    # Row 2: 2025-12-02 01:00 -> Year 25, Month 12, Day 2, Hour 1
-    r2 = sfc_df.iloc[2]
-    assert int(r2["year"]) == 25 and int(r2["month"]) == 12 and int(r2["day"]) == 2 and int(r2["hour"]) == 1
 
 
 def test_qgis_null_handled_as_blank():
@@ -1613,23 +1340,6 @@ def test_openpit_custom_polygon_preserved_roundtrip(tmp_path: Path):
     assert pit.get("_dimensions_edited") is False
 
 
-def test_first_timestamp_midnight_warning():
-    """High 5: Verify QA/QC audit report warns when first record starts at 00:00."""
-    from aermod_qgis.core.met_converter import validate_and_clean_met_dataframe
-
-    dates = pd.date_range("2025-01-01 00:00:00", periods=5, freq="h")
-    df = pd.DataFrame({
-        "datetime": dates,
-        "wd": [180.0] * 5,
-        "ws": [3.0] * 5,
-        "temp_c": [20.0] * 5,
-        "rh": [60.0] * 5,
-        "cloud": [3.0] * 5,
-    })
-    matched = {"datetime": "datetime", "wd": "wd", "ws": "ws", "temp_c": "temp_c", "rh": "rh", "cloud": "cloud"}
-    _, report = validate_and_clean_met_dataframe(df, matched)
-    warn_msgs = [f.message for f in report.warnings]
-    assert any("First record starts at 00:00" in msg and "Start of Hour" in msg for msg in warn_msgs)
 
 
 def test_long_road_names_no_collision():
@@ -1788,14 +1498,9 @@ def test_real_epa_aermod_end_to_end_run(tmp_path: Path):
     xlsx_path = tmp_path / "met_24hr.xlsx"
     met_df.to_excel(xlsx_path, index=False)
 
-    met_out = tmp_path / "met_out"
-    sfc_path, pfl_path = excel_to_sfc_pfl(
-        xlsx_path=xlsx_path,
-        out_dir=met_out,
-        lat=21.15,
-        lon=79.08,
-        hour_convention="start_of_hour",
-    )
+    sfc_path = _write_synthetic_sfc(tmp_path / "site.sfc", year=2024)
+    pfl_path = tmp_path / "site.pfl"
+    pfl_path.write_text("24  1  1  1  10.0  1  180.0  3.0  293.0  99.0  99.0\n", encoding="ascii")
     assert sfc_path.is_file()
     assert pfl_path.is_file()
 
@@ -2006,47 +1711,6 @@ def test_duplicate_bent_road_names_blocked(tmp_path: Path):
     assert any("duplicate source id" in err.lower() and "rd" in err.lower() for err in errors)
 
 
-def test_midnight_warning_suppressed_for_start_of_hour(tmp_path: Path):
-    """Medium: Midnight 00:00 warning must only appear under end_of_hour, not start_of_hour."""
-    import warnings
-    from aermod_qgis.core.met_converter import (
-        validate_and_clean_met_dataframe,
-        validate_met_excel,
-        excel_to_sfc_pfl,
-    )
-
-    dates = pd.date_range("2025-01-01 00:00:00", periods=24, freq="h")
-    df = pd.DataFrame({
-        "datetime": dates,
-        "wd": [180.0] * 24,
-        "ws": [3.0] * 24,
-        "temp_c": [20.0] * 24,
-        "rh": [60.0] * 24,
-        "cloud": [3.0] * 24,
-    })
-    matched = {"datetime": "datetime", "wd": "wd", "ws": "ws", "temp_c": "temp_c", "rh": "rh", "cloud": "cloud"}
-
-    # 1. Direct dataframe QA/QC check
-    _, rep_start = validate_and_clean_met_dataframe(df, matched, hour_convention="start_of_hour")
-    assert not any("First record starts at 00:00" in f.message for f in rep_start.warnings)
-
-    _, rep_end = validate_and_clean_met_dataframe(df, matched, hour_convention="end_of_hour")
-    assert any("First record starts at 00:00" in f.message for f in rep_end.warnings)
-
-    # 2. Excel wrapper check (validate_met_excel + excel_to_sfc_pfl)
-    xlsx_path = tmp_path / "midnight.xlsx"
-    df.to_excel(xlsx_path, index=False)
-
-    rep_xl_start = validate_met_excel(xlsx_path, hour_convention="start_of_hour")
-    assert not any("First record starts at 00:00" in f.message for f in rep_xl_start.warnings)
-
-    rep_xl_end = validate_met_excel(xlsx_path, hour_convention="end_of_hour")
-    assert any("First record starts at 00:00" in f.message for f in rep_xl_end.warnings)
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        excel_to_sfc_pfl(xlsx_path, tmp_path / "met_start", lat=20.0, lon=78.0, hour_convention="start_of_hour")
-    assert not any("First met record starts at 00:00" in str(w.message) for w in caught)
 
 
 
@@ -2288,3 +1952,450 @@ def test_prepare_dem_without_gdal_raises_clear_error(tmp_path: Path, monkeypatch
 
     with pytest.raises(RuntimeError, match="GDAL is not available"):
         tp_mod.prepare_dem_with_gdal(src, tmp_path / "dst.tif")
+
+
+# =============================================================================
+# Phase 3: AERMET Workflow Tests (Routes A, B, C)
+# =============================================================================
+
+
+def _write_synthetic_sfc_and_pfl(dir_path: Path, year: int = 2024) -> tuple[Path, Path]:
+    """Write minimal SYNTHETIC AERMET-formatted .sfc and .pfl files for unit tests."""
+    dir_path.mkdir(parents=True, exist_ok=True)
+    sfc = dir_path / "synthetic.sfc"
+    pfl = dir_path / "synthetic.pfl"
+    yr2 = year % 100
+    sfc.write_text(
+        "   21.150N   79.080E          UA_ID: 42867     SF_ID: 42867     OS_ID: SITE01    VERSION: 26135\n"
+        f"{yr2:2d}  1  1   1  1   -5.0  0.200 -9.000 -9.000 -999.   200.   50.0  0.100  1.00  0.15   3.00  180.0   10.0  293.0    2.0  0  0.00   50.  1013.  0  NAD  NS\n"
+        f"{yr2:2d}  1  1   1  2   -5.0  0.050 -9.000 -9.000 -999.   150.   20.0  0.100  1.00  0.15   0.00    0.0   10.0  292.0    2.0  0  0.00   55.  1013.  0  NAD  NS\n"
+        f"{yr2:2d}  1  1   1  3 -999.0 -9.000 -9.000 -9.000 -999.  -999. -99999.0  0.100  1.00  0.15 999.00  999.0   10.0  999.0    2.0  0  0.00  999.  9999.  9  NAD  NS\n"
+        f"{yr2:2d}  1  1   1  4   15.0  0.300  0.800  0.005  450.   300.  -40.0  0.100  1.00  0.15   4.00  210.0   10.0  295.0    2.0  0  0.00   45.  1012.  2  NAD  NS\n",
+        encoding="ascii",
+    )
+    pfl.write_text(
+        f"{yr2:2d}  1  1  1  10.0  1  180.0   3.00  293.0   99.0   99.0\n"
+        f"{yr2:2d}  1  1  2  10.0  1    0.0   0.00  292.0   99.0   99.0\n"
+        f"{yr2:2d}  1  1  3  10.0  1  999.0 999.00  999.0   99.0   99.0\n"
+        f"{yr2:2d}  1  1  4  10.0  1  210.0   4.00  295.0   99.0   99.0\n",
+        encoding="ascii",
+    )
+    return sfc, pfl
+
+
+def test_inspect_existing_met_files_route_a(tmp_path: Path):
+    """Route A: inspect header, period, calm %, and missing % without altering files."""
+    sfc, pfl = _write_synthetic_sfc_and_pfl(tmp_path, year=2024)
+    res = inspect_existing_met_files(sfc, pfl, source_type="AERMET")
+    assert res["ok"] is True, res["errors"]
+    assert res["route"] == "AERMET"
+    assert res["header"]["version"] == "26135"
+    assert res["header"]["sf_id"] == "42867"
+    assert res["header"]["ua_id"] == "42867"
+    assert res["period"]["hours"] == 4
+    assert res["stats"]["calm_hours"] == 1
+    assert res["stats"]["calm_pct"] == pytest.approx(25.0)
+    assert res["stats"]["missing_ws_hours"] == 1
+    assert res["stats"]["missing_ws_pct"] == pytest.approx(25.0)
+    assert res["stats"]["missing_temp_hours"] == 1
+    assert any("< 1 complete year" in w for w in res["warnings"])
+
+
+def test_validate_mmif_files_route_c(tmp_path: Path):
+    """Route C: validate MMIF .sfc/.pfl pair using pyaermod.met_ingest.MMIFConfig."""
+    sfc, pfl = _write_synthetic_sfc_and_pfl(tmp_path, year=2025)
+    res = validate_mmif_files(sfc, pfl, surface_station_id="MMIF01", upper_air_station_id="MMIF01")
+    assert res["ok"] is True, res["errors"]
+    assert res["route"] == "MMIF"
+    assert res["mmif_config"]["surface_station_id"] == "MMIF01"
+    assert any("MMIF" in w for w in res["warnings"])
+
+
+def test_validate_onsite_excel_no_fill_preserves_calms(tmp_path: Path):
+    """Route B Excel QA: never fills gaps or clips calms; flags exact rows and date conventions."""
+    df = pd.DataFrame({
+        "datetime": [
+            "2025-01-02 00:00",  # ISO + midnight -> shifts to 2025-01-01 Hour 24 under end_of_hour
+            "2025-01-02 01:00",
+            "2025.01.02 02:00",  # year-first dot format
+            "20250102 03:00",    # year-first compact format
+        ],
+        "wd": [350.0, -999, 10.0, 180.0],
+        "ws": [0.0, 2.5, "missing", 3.5],  # Row 0 calm 0.0 must stay 0.0!
+        "temp_c": [20.0, 21.0, 22.0, np.nan],
+    })
+    xl = tmp_path / "onsite.xlsx"
+    df.to_excel(xl, index=False)
+
+    out_df, report = validate_onsite_excel(xl, dayfirst=True, hour_convention="end_of_hour")
+    assert report.is_valid is True
+    # Midnight shifted to previous day hour 24
+    assert (int(out_df.iloc[0]["osyr"]), int(out_df.iloc[0]["osmo"]), int(out_df.iloc[0]["osdy"]), int(out_df.iloc[0]["oshr"])) == (2025, 1, 1, 24)
+    # Year-first dates read as Jan 2 (not Feb 1)
+    assert int(out_df.iloc[2]["osmo"]) == 1 and int(out_df.iloc[2]["osdy"]) == 2
+    assert int(out_df.iloc[3]["osmo"]) == 1 and int(out_df.iloc[3]["osdy"]) == 2
+    # Calm preserved untouched as 0.0
+    assert out_df.iloc[0]["ws"] == 0.0
+    assert report.calm_count == 1
+    # Missing cells stay NaN/None (NEVER interpolated!)
+    assert pd.isna(out_df.iloc[1]["wd"])
+    assert pd.isna(out_df.iloc[2]["ws"])
+    assert pd.isna(out_df.iloc[3]["temp_c"])
+    assert any("First record starts at 00:00" in f.message for f in report.warnings)
+
+    # Under start_of_hour, midnight warning must be suppressed and 00:00 is Hour 1
+    out_start, rep_start = validate_onsite_excel(xl, dayfirst=True, hour_convention="start_of_hour")
+    assert int(out_start.iloc[0]["osdy"]) == 2 and int(out_start.iloc[0]["oshr"]) == 1
+    assert not any("First record starts at 00:00" in f.message for f in rep_start.warnings)
+
+    # Unreadable text and absurd bounds fail with exact Excel row numbers
+    bad_df = pd.DataFrame({
+        "datetime": ["2025-01-01 01:00", "2025-01-01 02:00"],
+        "wd": [180.0, 420.0],
+        "ws": ["3.5 m/s", 2.0],
+        "temp_c": [25.0, 300.0],
+    })
+    bad_xl = tmp_path / "bad_onsite.xlsx"
+    bad_df.to_excel(bad_xl, index=False)
+    with pytest.raises(MetValidationError) as excinfo:
+        validate_onsite_excel(bad_xl)
+    err_rows = {(f.excel_row, f.column) for f in excinfo.value.errors}
+    assert (2, "ws") in err_rows
+    assert (3, "wd") in err_rows
+    assert (3, "temp_c") in err_rows
+
+
+def test_write_onsite_fixed_format_single_and_dual_height(tmp_path: Path):
+    """Verify ONSITE ASCII output preserves -999.00 missing and 0.00 calm with exact Fortran formats."""
+    df = pd.DataFrame({
+        "osyr": [2025, 2025],
+        "osmo": [1, 1],
+        "osdy": [1, 1],
+        "oshr": [1, 2],
+        "wd": [180.0, np.nan],
+        "ws": [0.0, 3.25],
+        "temp_c": [22.5, np.nan],
+    })
+    single_p, reads, fmts, heights = write_onsite_fixed_format(
+        df, tmp_path / "os_single.dat", wind_height_m=10.0, temp_height_m=10.0
+    )
+    assert reads == [["OSYR", "OSMO", "OSDY", "OSHR", "WD01", "WS01", "TT01"]]
+    assert heights == [10.0]
+    lines = single_p.read_text(encoding="ascii").splitlines()
+    assert len(lines) == 2
+    # Row 0: calm ws == 0.00
+    assert lines[0] == "2025  1  1  1   180.00     0.00    22.50"
+    # Row 1: missing wd/temp == -999.00
+    assert lines[1] == "2025  1  1  2  -999.00     3.25  -999.00"
+    assert len(fmts) == 1
+
+    dual_p, dreads, dfmts, dheights = write_onsite_fixed_format(
+        df, tmp_path / "os_dual.dat", wind_height_m=10.0, temp_height_m=2.0
+    )
+    assert dreads == [["OSYR", "OSMO", "OSDY", "OSHR", "HT01", "WD01", "WS01"], ["HT02", "TT02"]]
+    assert len(dfmts) == 2
+    assert dheights == [10.0, 2.0]
+    dlines = dual_p.read_text(encoding="ascii").splitlines()
+    assert len(dlines) == 4
+    assert "  10.00" in dlines[0] and "   2.00" in dlines[1]
+
+
+def test_validate_ist_gmt_offset_requires_explicit_integer():
+    """IST UTC+5:30 must NEVER be auto-rounded; user must choose -5 or -6 explicitly."""
+    with pytest.raises(ValueError):
+        validate_ist_gmt_offset(None)
+    with pytest.raises(ValueError):
+        validate_ist_gmt_offset(-5.5)  # type: ignore[arg-type]
+    adj5, w5 = validate_ist_gmt_offset(-5)
+    assert adj5 == -5 and any("30 minutes" in w for w in w5)
+    adj6, w6 = validate_ist_gmt_offset(-6)
+    assert adj6 == -6 and any("30 minutes" in w for w in w6)
+
+
+def test_validate_surface_characteristics_no_defaults(tmp_path: Path):
+    """Never allow silent AERMETStage3 defaults (0.15/1.0/0.1) or missing source_of_values."""
+    with pytest.raises(ValueError, match="Source of surface values"):
+        validate_surface_characteristics(
+            frequency="ANNUAL", sectors=[(0, 360)], site_char=[(1, 1, 0.20, 1.2, 0.30)], source_of_values=""
+        )
+    with pytest.raises(ValueError, match="sectors"):
+        validate_surface_characteristics(
+            frequency="ANNUAL", sectors=[], site_char=[], source_of_values="Literature ref"
+        )
+    with pytest.raises(ValueError, match="Expected 4"):
+        validate_surface_characteristics(
+            frequency="SEASONAL", sectors=[(0, 360)], site_char=[(1, 1, 0.20, 1.2, 0.30)], source_of_values="Literature ref"
+        )
+    cfg = validate_surface_characteristics(
+        frequency="ANNUAL",
+        sectors=[(0, 360)],
+        site_char=[(1, 1, 0.22, 1.4, 0.35)],
+        source_of_values="User field survey 2025",
+    )
+    assert cfg["mode"] == "SITE_CHAR"
+    assert cfg["site_char"] == [(1, 1, 0.22, 1.4, 0.35)]
+
+
+def test_run_aermet_workflow_rejects_bad_inputs_and_missing_binary(tmp_path: Path):
+    """Refuse missing aermet binary, non-integer surface ID (KATL), and missing upper-air elevation."""
+    ua = tmp_path / "ua.fsl"
+    ua.write_text("SYNTHETIC FSL\n", encoding="ascii")
+    sf = tmp_path / "sf.ish"
+    sf.write_text("SYNTHETIC ISHD\n", encoding="ascii")
+
+    # Missing binary
+    res_no_bin = run_aermet_workflow(
+        bin_dir=tmp_path / "empty_bin",
+        output_dir=tmp_path / "out",
+        start_date="2025/01/01",
+        end_date="2025/01/02",
+        upper_air_file=ua,
+        upper_air_format="FSL",
+        upper_air_station_id="42867",
+        upper_air_lat=21.1,
+        upper_air_lon=79.1,
+        upper_air_elevation_m=310.0,
+        gmt_to_lst_adj=-5,
+        surface_file=sf,
+        surface_format="ISHD",
+        surface_station_id="42867",
+        surface_lat=21.1,
+        surface_lon=79.1,
+        surface_elevation_m=310.0,
+        surface_anemometer_height_m=10.0,
+        site_char_frequency="ANNUAL",
+        site_char_sectors=[(0, 360)],
+        site_char_records=[(1, 1, 0.2, 1.5, 0.4)],
+        surface_char_source="User table",
+    )
+    assert res_no_bin["ok"] is False
+    assert any("not found" in e.lower() for e in res_no_bin["errors"])
+
+    # Fake binary exists, test integer-only surface station ID & missing upper-air elevation
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_exe = fake_bin / "aermet"
+    fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    fake_exe.chmod(0o755)
+
+    res_bad = run_aermet_workflow(
+        bin_dir=fake_bin,
+        output_dir=tmp_path / "out",
+        start_date="2025/01/01",
+        end_date="2025/01/02",
+        upper_air_file=ua,
+        upper_air_format="FSL",
+        upper_air_station_id="42867",
+        upper_air_lat=21.1,
+        upper_air_lon=79.1,
+        upper_air_elevation_m=None,  # type: ignore[arg-type]
+        gmt_to_lst_adj=-5,
+        surface_file=sf,
+        surface_format="ISHD",
+        surface_station_id="KATL",  # Must fail: METPREP requires integer WBAN
+        surface_lat=21.1,
+        surface_lon=79.1,
+        surface_elevation_m=310.0,
+        surface_anemometer_height_m=10.0,
+        site_char_frequency="ANNUAL",
+        site_char_sectors=[(0, 360)],
+        site_char_records=[(1, 1, 0.2, 1.5, 0.4)],
+        surface_char_source="User table",
+    )
+    assert res_bad["ok"] is False
+    joined = " ".join(res_bad["errors"])
+    assert "elevation" in joined.lower()
+    assert "integer" in joined.lower() or "wban" in joined.lower()
+
+
+def test_run_aermet_workflow_generates_stage1_stage3_no_stage2(tmp_path: Path):
+    """Route B: synthetic fake AERMET runner verifies Stage1+Stage3 only, IST offset, ADJ_U* toggle, and banner check."""
+    import os, sys
+
+    if os.name == "nt":
+        pytest.skip("Fake POSIX shebang script not applicable on Windows")
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_py = tmp_path / "fake_aermet.py"
+    fake_script = r"""import pathlib, sys
+deck = sys.argv[1]
+if "stage1" in deck:
+    pathlib.Path("stage1.out").write_text(
+        "  ERROR MESSAGES        0 MESSAGES\n"
+        "  WARNING MESSAGES      1 MESSAGES\n"
+        "  QA MESSAGES           2 MESSAGES\n",
+        encoding="latin-1",
+    )
+    pathlib.Path("stage1.msg").write_text(
+        " SURFACE    W41     CHK_LOC   : Synthetic warning\n"
+        " ONSITE     Q61     OS_QA     : Synthetic QA note\n",
+        encoding="latin-1",
+    )
+    pathlib.Path("stage1_ua.qa").write_text("SYNTHETIC\n", encoding="ascii")
+    pathlib.Path("stage1_os.qa").write_text("SYNTHETIC\n", encoding="ascii")
+    print(" AERMET FINISHED SUCCESSFULLY")
+else:
+    mode = pathlib.Path("FAKE_MODE").read_text().strip() if pathlib.Path("FAKE_MODE").exists() else "ok"
+    if mode == "fail_exit0":
+        pathlib.Path("stage3.out").write_text("  ERROR MESSAGES        1 MESSAGES\n", encoding="latin-1")
+        pathlib.Path("stage3.msg").write_text(" METPREP    E72     PBL_TEST  : Synthetic fatal error\n", encoding="latin-1")
+        print(" AERMET FINISHED UN-SUCCESSFULLY")
+    else:
+        pathlib.Path("stage3.out").write_text("  ERROR MESSAGES        0 MESSAGES\n", encoding="latin-1")
+        pathlib.Path("stage3.msg").write_text(" METPREP    I70     PBL_TEST  : Synthetic ok\n", encoding="latin-1")
+        pathlib.Path("aermod.sfc").write_text(
+            "   21.150N   79.080E          UA_ID: 42867     SF_ID:          OS_ID: SITE01    VERSION: 26135\n"
+            "25  1  1   1  1   -5.0  0.200 -9.000 -9.000 -999.   200.   50.0  0.250  1.20  0.22   3.00  180.0   10.0  293.0    2.0  0  0.00   50.  1013.  0  NAD  NS\n"
+            "25  1  1   1  2   -5.0  0.050 -9.000 -9.000 -999.   150.   20.0  0.250  1.20  0.22   0.00    0.0   10.0  292.0    2.0  0  0.00   55.  1013.  0  NAD  NS\n",
+            encoding="ascii",
+        )
+        pathlib.Path("aermod.pfl").write_text(
+            "25  1  1  1  10.0  1  180.0   3.00  293.0   99.0   99.0\n"
+            "25  1  1  2  10.0  1    0.0   0.00  292.0   99.0   99.0\n",
+            encoding="ascii",
+        )
+        print(" AERMET FINISHED SUCCESSFULLY")
+"""
+    fake_py.write_text(fake_script, encoding="utf-8")
+    fake_exe = fake_bin / "aermet"
+    fake_exe.write_text(f'#!/bin/sh\nexec {sys.executable} {fake_py} "$@"\n', encoding="utf-8")
+    fake_exe.chmod(0o755)
+
+    ua = tmp_path / "ua.fsl"
+    ua.write_text("SYNTHETIC FSL\n", encoding="ascii")
+    os_xl = tmp_path / "onsite.xlsx"
+    pd.DataFrame({
+        "datetime": ["2025-01-01 01:00", "2025-01-01 02:00"],
+        "wd": [180.0, 190.0],
+        "ws": [3.0, 0.0],
+        "temp_c": [20.0, 19.0],
+    }).to_excel(os_xl, index=False)
+
+    res = run_aermet_workflow(
+        bin_dir=fake_bin,
+        output_dir=tmp_path / "aermet_out",
+        start_date="2025/01/01",
+        end_date="2025/01/01",
+        upper_air_file=ua,
+        upper_air_format="FSL",
+        upper_air_station_id="42867",
+        upper_air_lat=21.15,
+        upper_air_lon=79.08,
+        upper_air_elevation_m=310.0,
+        gmt_to_lst_adj=-5,
+        onsite_excel_path=os_xl,
+        onsite_station_id="SITE01",
+        onsite_lat=21.15,
+        onsite_lon=79.08,
+        onsite_elevation_m=300.0,
+        onsite_wind_height_m=10.0,
+        onsite_temp_height_m=10.0,
+        onsite_threshold_ms=0.5,
+        site_char_frequency="ANNUAL",
+        site_char_sectors=[(0.0, 360.0)],
+        site_char_records=[(1, 1, 0.22, 1.20, 0.25)],
+        surface_char_source="Site landuse survey",
+        adj_ustar=False,
+    )
+    assert res["ok"] is True, res["errors"]
+    assert res["gmt_to_lst_adj"] == -5
+    assert res["adj_ustar"] is False
+    assert res["surface_char_source"] == "Site landuse survey"
+    assert res["calm_pct"] == pytest.approx(50.0)
+    assert res["missing_pct"] == pytest.approx(0.0)
+    assert len(res["stages"]) == 2
+    assert [s["stage"] for s in res["stages"]] == [1, 3]
+    assert not (Path(res["run_dir"]) / "stage2.inp").exists()
+
+    s1_text = Path(res["stage1_inp"]).read_text(encoding="utf-8")
+    assert "42867 21.15N 79.08E -5 310" in s1_text
+    assert "SITE01 21.15N 79.08E 0 300" in s1_text
+    assert "THRESHOLD  0.5" in s1_text
+    assert "RANGE      WS 0 < 50 -999." in s1_text
+    assert "OSHEIGHTS  10" in s1_text
+
+    s3_text = Path(res["stage3_inp"]).read_text(encoding="utf-8")
+    assert "SITE_CHAR  1 1 0.22 1.2 0.25" in s3_text
+    assert "ADJ_U*" not in s3_text
+
+
+def test_real_epa_aermet_run_skipped_without_epa_bin_dir():
+    """Real EPA AERMET test must read EPA_BIN_DIR and skip when absent."""
+    import os
+    epa_bin_dir = os.environ.get("EPA_BIN_DIR", "").strip()
+    if not epa_bin_dir:
+        pytest.skip("EPA_BIN_DIR environment variable is not set")
+    if find_aermet_executable(epa_bin_dir) is None:
+        pytest.skip(f"No aermet executable found in EPA_BIN_DIR={epa_bin_dir}")
+    pytest.skip("Real EPA AERMET test case fixture not yet bundled (scheduled for Phase 4)")
+
+
+def test_aermet_adj_ustar_and_exit0_failure(tmp_path: Path):
+    """Verify ADJ_U* is emitted only when enabled and exit-code-0 UN-SUCCESSFULLY is caught."""
+    import os, sys
+
+    if os.name == "nt":
+        pytest.skip("Fake POSIX shebang script not applicable on Windows")
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_py = tmp_path / "fake_aermet_fail.py"
+    fake_script = r"""import pathlib, sys
+deck = sys.argv[1]
+if "stage1" in deck:
+    pathlib.Path("stage1.out").write_text("  ERROR MESSAGES        0 MESSAGES\n", encoding="latin-1")
+    pathlib.Path("stage1.msg").write_text("", encoding="latin-1")
+    print(" AERMET FINISHED SUCCESSFULLY")
+else:
+    pathlib.Path("stage3.out").write_text("  ERROR MESSAGES        1 MESSAGES\n", encoding="latin-1")
+    pathlib.Path("stage3.msg").write_text(" METPREP    E72     PBL_TEST  : Synthetic fatal\n", encoding="latin-1")
+    print(" AERMET FINISHED UN-SUCCESSFULLY")
+"""
+    fake_py.write_text(fake_script, encoding="utf-8")
+    fake_exe = fake_bin / "aermet"
+    fake_exe.write_text(f'#!/bin/sh\nexec {sys.executable} {fake_py} "$@"\n', encoding="utf-8")
+    fake_exe.chmod(0o755)
+
+    ua = tmp_path / "ua.fsl"
+    ua.write_text("SYNTHETIC FSL\n", encoding="ascii")
+    os_xl = tmp_path / "onsite.xlsx"
+    pd.DataFrame({
+        "datetime": ["2025-01-01 01:00"],
+        "wd": [180.0],
+        "ws": [3.0],
+        "temp_c": [20.0],
+    }).to_excel(os_xl, index=False)
+
+    res = run_aermet_workflow(
+        bin_dir=fake_bin,
+        output_dir=tmp_path / "aermet_out",
+        start_date="2025/01/01",
+        end_date="2025/01/01",
+        upper_air_file=ua,
+        upper_air_format="FSL",
+        upper_air_station_id="42867",
+        upper_air_lat=21.15,
+        upper_air_lon=79.08,
+        upper_air_elevation_m=310.0,
+        gmt_to_lst_adj=-6,
+        onsite_excel_path=os_xl,
+        onsite_station_id="SITE01",
+        onsite_lat=21.15,
+        onsite_lon=79.08,
+        onsite_elevation_m=300.0,
+        onsite_wind_height_m=10.0,
+        onsite_temp_height_m=10.0,
+        onsite_threshold_ms=0.5,
+        site_char_frequency="ANNUAL",
+        site_char_sectors=[(0.0, 360.0)],
+        site_char_records=[(1, 1, 0.22, 1.20, 0.25)],
+        surface_char_source="Site landuse survey",
+        adj_ustar=True,
+    )
+    assert res["ok"] is False
+    assert res["adj_ustar"] is True
+    assert res["gmt_to_lst_adj"] == -6
+    s3_text = Path(res["stage3_inp"]).read_text(encoding="utf-8")
+    assert "METHOD     STABLEBL ADJ_U*" in s3_text
+    assert any("E72" in e or "stage 3 failed" in e.lower() for e in res["errors"])

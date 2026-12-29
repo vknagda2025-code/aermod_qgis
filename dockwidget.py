@@ -1,8 +1,8 @@
 """AERMOD EIA Helper - 3-Tab QGIS DockWidget.
 
-Tab 1: Met Data conversion (Excel -> .sfc & .pfl)
+Tab 1: Meteorology via EPA AERMET (Route A: existing .sfc/.pfl, Route B: run AERMET, Route C: MMIF)
 Tab 2: Source Layer creation & digitizing triggers (POINT, LINE, AREAPOLY, OPENPIT)
-Tab 3: DEM configuration, AERMOD execution & contour visualization
+Tab 3: DEM (AERMAP) configuration, AERMOD execution & contour visualization
 """
 
 from __future__ import annotations
@@ -25,10 +25,14 @@ try:
         QGroupBox,
         QHBoxLayout,
         QLabel,
+        QLineEdit,
         QMessageBox,
         QPushButton,
         QScrollArea,
         QSpinBox,
+        QStackedWidget,
+        QTableWidget,
+        QTableWidgetItem,
         QTabWidget,
         QTextEdit,
         QVBoxLayout,
@@ -60,10 +64,14 @@ except ImportError:
             QGroupBox,
             QHBoxLayout,
             QLabel,
+            QLineEdit,
             QMessageBox,
             QPushButton,
             QScrollArea,
             QSpinBox,
+            QStackedWidget,
+            QTableWidget,
+            QTableWidgetItem,
             QTabWidget,
             QTextEdit,
             QVBoxLayout,
@@ -84,9 +92,31 @@ except ImportError:
                 def emit(self, *a, **k): pass
             return _DummySignal()
 
-from .core.met_converter import excel_to_sfc_pfl
+from .core.aermet_workflow import (
+    inspect_existing_met_files,
+    run_aermet_workflow,
+    validate_mmif_files,
+    validate_onsite_excel,
+)
 from .core.aermod_runner import run_aermod_pipeline
 from .source_layers import create_or_activate_source_layer, export_qgis_layers_to_dict
+
+
+class AermetExecutionThread(QThread):
+    """Background worker thread running EPA AERMET via pyaermod.aermet_runner."""
+    finished_signal = pyqtSignal(dict)
+    error_signal = pyqtSignal(str)
+
+    def __init__(self, aermet_kwargs: Dict[str, Any]):
+        super().__init__()
+        self.aermet_kwargs = dict(aermet_kwargs)
+
+    def run(self):
+        try:
+            res = run_aermet_workflow(**self.aermet_kwargs)
+            self.finished_signal.emit(res)
+        except Exception as exc:
+            self.error_signal.emit(str(exc))
 
 
 class AermodExecutionThread(QThread):
@@ -133,6 +163,7 @@ class AermodDockWidget(QDockWidget):
         self.setWindowTitle("AERMOD EIA Helper")
         self.setObjectName("AermodDockWidget")
         self._worker: Optional[AermodExecutionThread] = None
+        self._aermet_worker: Optional[AermetExecutionThread] = None
 
         if not HAS_GUI:
             return
@@ -160,186 +191,429 @@ class AermodDockWidget(QDockWidget):
         self.tabs.addTab(self.tab_run, "3. DEM & Run")
 
     # =========================================================================
-    # Tab 1: Meteorological Data Preprocessing
+    # Tab 1: Meteorological Data (AERMET Routes A, B, C)
     # =========================================================================
     def _setup_tab_met(self):
-        layout = QVBoxLayout(self.tab_met)
+        outer = QVBoxLayout(self.tab_met)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
 
-        grp_input = QGroupBox("Meteorological Excel Input")
-        form_layout = QFormLayout(grp_input)
+        # Route selector
+        grp_route = QGroupBox("Meteorology Source (No Python boundary-layer estimates)")
+        rf = QFormLayout(grp_route)
+        self.combo_met_route = QComboBox()
+        self.combo_met_route.addItems([
+            "A. Existing AERMET files (.sfc + .pfl)",
+            "B. Run EPA AERMET (aermet.exe)",
+            "C. EPA MMIF files (.sfc + .pfl from WRF)",
+        ])
+        rf.addRow("Route:", self.combo_met_route)
+        layout.addWidget(grp_route)
 
+        self.met_stack = QStackedWidget()
+        self.combo_met_route.currentIndexChanged.connect(self.met_stack.setCurrentIndex)
+        layout.addWidget(self.met_stack)
+
+        # --- Route A: Existing AERMET files ---
+        page_a = QWidget()
+        la = QVBoxLayout(page_a)
+        grp_a = QGroupBox("Route A: Existing AERMET Output")
+        fa = QFormLayout(grp_a)
+        self.fw_aermet_sfc_a = QgsFileWidget()
+        self.fw_aermet_sfc_a.setStorageMode(QgsFileWidget.GetFile)
+        self.fw_aermet_sfc_a.setFilter("Surface Files (*.sfc *.SFC);;All Files (*.*)")
+        fa.addRow("Surface (.sfc):", self.fw_aermet_sfc_a)
+
+        self.fw_aermet_pfl_a = QgsFileWidget()
+        self.fw_aermet_pfl_a.setStorageMode(QgsFileWidget.GetFile)
+        self.fw_aermet_pfl_a.setFilter("Profile Files (*.pfl *.PFL);;All Files (*.*)")
+        fa.addRow("Profile (.pfl):", self.fw_aermet_pfl_a)
+        la.addWidget(grp_a)
+
+        self.btn_load_route_a = QPushButton("Validate & Load AERMET Files into Tab 3")
+        self.btn_load_route_a.clicked.connect(self._on_load_route_a_clicked)
+        la.addWidget(self.btn_load_route_a)
+        la.addStretch()
+        self.met_stack.addWidget(page_a)
+
+        # --- Route B: Run EPA AERMET ---
+        page_b = QWidget()
+        lb = QVBoxLayout(page_b)
+
+        grp_ua = QGroupBox("Upper-Air Soundings (Required)")
+        fua = QFormLayout(grp_ua)
+        self.fw_ua_file = QgsFileWidget()
+        self.fw_ua_file.setStorageMode(QgsFileWidget.GetFile)
+        fua.addRow("Upper-Air File:", self.fw_ua_file)
+        self.combo_ua_fmt = QComboBox()
+        self.combo_ua_fmt.addItems(["FSL", "IGRA", "6201FB", "6201VB"])
+        fua.addRow("Format:", self.combo_ua_fmt)
+        self.txt_ua_id = QLineEdit()
+        self.txt_ua_id.setPlaceholderText("e.g. 42867")
+        fua.addRow("Station ID:", self.txt_ua_id)
+        self.txt_ua_lat = QLineEdit()
+        self.txt_ua_lat.setPlaceholderText("deg N (required)")
+        fua.addRow("Latitude:", self.txt_ua_lat)
+        self.txt_ua_lon = QLineEdit()
+        self.txt_ua_lon.setPlaceholderText("deg E (required)")
+        fua.addRow("Longitude:", self.txt_ua_lon)
+        self.txt_ua_elev = QLineEdit()
+        self.txt_ua_elev.setPlaceholderText("meters (required, E05)")
+        fua.addRow("Elevation (m):", self.txt_ua_elev)
+        self.combo_gmt_offset = QComboBox()
+        self.combo_gmt_offset.addItem("-- Choose GMT-to-LST offset (required) --", None)
+        self.combo_gmt_offset.addItem("-5 (UTC+5:00; 30 min behind IST UTC+5:30)", -5)
+        self.combo_gmt_offset.addItem("-6 (UTC+6:00; 30 min ahead of IST UTC+5:30)", -6)
+        for z in range(-12, 13):
+            if z not in (-5, -6):
+                self.combo_gmt_offset.addItem(f"{z} (LST = GMT - ({z}))", z)
+        self.combo_gmt_offset.setToolTip(
+            "AERMET LOCATION accepts whole hours only (LST = GMT - adj). "
+            "IST is UTC+5:30; choose -5 or -6 explicitly."
+        )
+        fua.addRow("GMT-to-LST Adj:", self.combo_gmt_offset)
+        lb.addWidget(grp_ua)
+
+        grp_sf = QGroupBox("Hourly Surface File (Optional if On-Site Excel given)")
+        fsf = QFormLayout(grp_sf)
+        self.fw_sf_file = QgsFileWidget()
+        self.fw_sf_file.setStorageMode(QgsFileWidget.GetFile)
+        fsf.addRow("Surface File:", self.fw_sf_file)
+        self.combo_sf_fmt = QComboBox()
+        self.combo_sf_fmt.addItems(["ISHD", "CD144", "CD144FB", "SCRAM", "SAMSON", "HUSWO", "GHCN"])
+        fsf.addRow("Format:", self.combo_sf_fmt)
+        self.txt_sf_id = QLineEdit()
+        self.txt_sf_id.setPlaceholderText("Integer WBAN/station ID only")
+        fsf.addRow("Station ID (int):", self.txt_sf_id)
+        self.txt_sf_lat = QLineEdit()
+        fsf.addRow("Latitude:", self.txt_sf_lat)
+        self.txt_sf_lon = QLineEdit()
+        fsf.addRow("Longitude:", self.txt_sf_lon)
+        self.txt_sf_elev = QLineEdit()
+        fsf.addRow("Elevation (m):", self.txt_sf_elev)
+        self.txt_sf_anem_h = QLineEdit()
+        self.txt_sf_anem_h.setPlaceholderText("NWS_HGT WIND (m)")
+        fsf.addRow("Anem. Height (m):", self.txt_sf_anem_h)
+        self.txt_sf_tadj = QLineEdit()
+        self.txt_sf_tadj.setPlaceholderText("Required for SCRAM/GHCN")
+        fsf.addRow("Surface tadjust:", self.txt_sf_tadj)
+        lb.addWidget(grp_sf)
+
+        grp_os = QGroupBox("On-Site Hourly Excel (Optional; raw observations only)")
+        fos = QFormLayout(grp_os)
         self.fw_excel = QgsFileWidget()
         self.fw_excel.setStorageMode(QgsFileWidget.GetFile)
         self.fw_excel.setFilter("Excel Files (*.xlsx *.xls);;All Files (*.*)")
-        form_layout.addRow("Met Excel (.xlsx):", self.fw_excel)
-
-        self.spin_lat = QDoubleSpinBox()
-        self.spin_lat.setRange(-90.0, 90.0)
-        self.spin_lat.setDecimals(4)
-        self.spin_lat.setValue(34.0500)
-        form_layout.addRow("Latitude (°N):", self.spin_lat)
-
-        self.spin_lon = QDoubleSpinBox()
-        self.spin_lon.setRange(-180.0, 180.0)
-        self.spin_lon.setDecimals(4)
-        self.spin_lon.setValue(-118.2500)
-        form_layout.addRow("Longitude (°E):", self.spin_lon)
-
-        self.combo_cloud_unit = QComboBox()
-        self.combo_cloud_unit.addItems(["Auto-detect", "Tenths (0-10)", "Oktas (0-8)", "Percent (0-100%)"])
-        self.combo_cloud_unit.setToolTip("Select the unit system for cloud cover. Auto-detect parses column header names.")
-        form_layout.addRow("Cloud Cover Units:", self.combo_cloud_unit)
-
+        fos.addRow("On-Site Excel:", self.fw_excel)
+        self.txt_os_id = QLineEdit()
+        self.txt_os_id.setPlaceholderText("Max 8 chars, e.g. SITE01")
+        fos.addRow("On-Site ID:", self.txt_os_id)
+        self.txt_os_lat = QLineEdit()
+        fos.addRow("Latitude:", self.txt_os_lat)
+        self.txt_os_lon = QLineEdit()
+        fos.addRow("Longitude:", self.txt_os_lon)
+        self.txt_os_elev = QLineEdit()
+        fos.addRow("Elevation (m):", self.txt_os_elev)
+        self.txt_os_wind_h = QLineEdit()
+        self.txt_os_wind_h.setPlaceholderText("m AGL (required)")
+        fos.addRow("Wind Height (m):", self.txt_os_wind_h)
+        self.txt_os_temp_h = QLineEdit()
+        self.txt_os_temp_h.setPlaceholderText("m AGL (required)")
+        fos.addRow("Temp Height (m):", self.txt_os_temp_h)
+        self.txt_os_thresh = QLineEdit()
+        self.txt_os_thresh.setPlaceholderText("m/s (required, THRESHOLD)")
+        fos.addRow("Anem. Threshold:", self.txt_os_thresh)
         self.combo_hour_conv = QComboBox()
-        self.combo_hour_conv.addItems(["End of Hour (01:00 = Hour 1, standard)", "Start of Hour (00:00 = Hour 1)"])
-        self.combo_hour_conv.setToolTip("Timestamp convention: standard meteorological monitoring stamps ending hour (01:00 represents 00:00-01:00).")
-        form_layout.addRow("Hour Convention:", self.combo_hour_conv)
+        self.combo_hour_conv.addItems(["End of Hour (01:00 = Hour 1)", "Start of Hour (00:00 = Hour 1)"])
+        fos.addRow("Hour Convention:", self.combo_hour_conv)
+        self.combo_cloud_unit = QComboBox()
+        self.combo_cloud_unit.addItems(["Tenths (0-10)", "Oktas (0-8)", "Percent (0-100%)"])
+        self.combo_cloud_unit.setToolTip("Used for QA validation only if a cloud column exists in Excel.")
+        fos.addRow("Cloud Unit (QA):", self.combo_cloud_unit)
+        self.btn_validate_met = QPushButton("Audit On-Site Excel (No Filling)")
+        self.btn_validate_met.clicked.connect(self._on_validate_met_clicked)
+        fos.addRow("", self.btn_validate_met)
+        lb.addWidget(grp_os)
 
+        grp_sc = QGroupBox("Surface Characteristics (No AERSURFACE auto-run; no defaults)")
+        fsc = QFormLayout(grp_sc)
+        self.fw_aersurf = QgsFileWidget()
+        self.fw_aersurf.setStorageMode(QgsFileWidget.GetFile)
+        self.fw_aersurf.setToolTip("Optional existing AERSURFACE file. Leave blank to use SITE_CHAR table below.")
+        fsc.addRow("AERSURF File:", self.fw_aersurf)
+        self.combo_sc_freq = QComboBox()
+        self.combo_sc_freq.addItems(["ANNUAL", "SEASONAL", "MONTHLY"])
+        fsc.addRow("Frequency:", self.combo_sc_freq)
+        self.tbl_site_char = QTableWidget(1, 7)
+        self.tbl_site_char.setHorizontalHeaderLabels(
+            ["Period", "Sector", "Start°", "End°", "Albedo", "Bowen", "z0 (m)"]
+        )
+        self.tbl_site_char.setMaximumHeight(140)
+        fsc.addRow("SITE_CHAR:", self.tbl_site_char)
+        h_sc_btns = QHBoxLayout()
+        btn_add_sc = QPushButton("+ Row")
+        btn_add_sc.clicked.connect(lambda: self.tbl_site_char.insertRow(self.tbl_site_char.rowCount()))
+        btn_del_sc = QPushButton("- Row")
+        btn_del_sc.clicked.connect(
+            lambda: self.tbl_site_char.removeRow(self.tbl_site_char.rowCount() - 1)
+            if self.tbl_site_char.rowCount() > 0 else None
+        )
+        h_sc_btns.addWidget(btn_add_sc)
+        h_sc_btns.addWidget(btn_del_sc)
+        fsc.addRow("", h_sc_btns)
+        self.txt_sc_source = QLineEdit()
+        self.txt_sc_source.setPlaceholderText("Required: document source/basis of albedo, Bowen, z0")
+        fsc.addRow("Source of Values:", self.txt_sc_source)
+        lb.addWidget(grp_sc)
+
+        grp_run_b = QGroupBox("AERMET Execution Settings")
+        frb = QFormLayout(grp_run_b)
+        self.txt_met_start = QLineEdit()
+        self.txt_met_start.setPlaceholderText("YYYY/MM/DD")
+        frb.addRow("Start Date:", self.txt_met_start)
+        self.txt_met_end = QLineEdit()
+        self.txt_met_end.setPlaceholderText("YYYY/MM/DD")
+        frb.addRow("End Date:", self.txt_met_end)
+        self.chk_adj_ustar = QCheckBox("Enable optional ADJ_U* (METHOD STABLEBL ADJ_U*)")
+        self.chk_adj_ustar.setChecked(False)
+        frb.addRow("", self.chk_adj_ustar)
         self.fw_met_out = QgsFileWidget()
         self.fw_met_out.setStorageMode(QgsFileWidget.GetDirectory)
-        default_met_out = str(Path.home() / "aermod_projects" / "met")
-        self.fw_met_out.setFilePath(default_met_out)
-        form_layout.addRow("Output Folder:", self.fw_met_out)
+        self.fw_met_out.setFilePath(str(Path.home() / "aermod_projects" / "met"))
+        frb.addRow("Output Folder:", self.fw_met_out)
+        lb.addWidget(grp_run_b)
 
-        layout.addWidget(grp_input)
-
-        lbl_disclaimer = QLabel(
-            "<span style='color: #b25900; font-size: 11px;'>"
-            "<b>Note:</b> Built-in met converter generates screening estimates (fixed sensible heat flux, "
-            "neutral boundary layer guesses). For regulatory compliance and official EC submissions, "
-            "use official US EPA AERMET preprocessor output.</span>"
-        )
-        lbl_disclaimer.setWordWrap(True)
-        layout.addWidget(lbl_disclaimer)
-
-        h_btn_layout = QHBoxLayout()
-        self.btn_validate_met = QPushButton("Audit / Validate Excel")
-        self.btn_validate_met.setStyleSheet("padding: 6px;")
-        self.btn_validate_met.setToolTip("Inspect Excel for missing values, sentinels (-999), and physical bounds before running.")
-        self.btn_validate_met.clicked.connect(self._on_validate_met_clicked)
-        h_btn_layout.addWidget(self.btn_validate_met)
-
-        self.btn_gen_met = QPushButton("Generate SFC & PFL")
+        self.btn_gen_met = QPushButton("Run EPA AERMET (Stage 1 + METPREP)")
         self.btn_gen_met.setStyleSheet("font-weight: bold; padding: 6px; background-color: #2e7d32; color: white;")
-        self.btn_gen_met.clicked.connect(self._on_generate_met_clicked)
-        h_btn_layout.addWidget(self.btn_gen_met)
+        self.btn_gen_met.clicked.connect(self._on_run_aermet_clicked)
+        lb.addWidget(self.btn_gen_met)
+        self.met_stack.addWidget(page_b)
 
-        layout.addLayout(h_btn_layout)
+        # --- Route C: EPA MMIF files ---
+        page_c = QWidget()
+        lc = QVBoxLayout(page_c)
+        grp_c = QGroupBox("Route C: EPA MMIF Output (from WRF/MM5/RAMS)")
+        fc = QFormLayout(grp_c)
+        self.fw_mmif_sfc = QgsFileWidget()
+        self.fw_mmif_sfc.setStorageMode(QgsFileWidget.GetFile)
+        self.fw_mmif_sfc.setFilter("Surface Files (*.sfc *.SFC);;All Files (*.*)")
+        fc.addRow("MMIF Surface (.sfc):", self.fw_mmif_sfc)
+        self.fw_mmif_pfl = QgsFileWidget()
+        self.fw_mmif_pfl.setStorageMode(QgsFileWidget.GetFile)
+        self.fw_mmif_pfl.setFilter("Profile Files (*.pfl *.PFL);;All Files (*.*)")
+        fc.addRow("MMIF Profile (.pfl):", self.fw_mmif_pfl)
+        self.txt_mmif_sf_id = QLineEdit("MMIF")
+        fc.addRow("Surface Station ID:", self.txt_mmif_sf_id)
+        self.txt_mmif_ua_id = QLineEdit("MMIF")
+        fc.addRow("Upper-Air ID:", self.txt_mmif_ua_id)
+        lc.addWidget(grp_c)
+        self.btn_load_route_c = QPushButton("Validate & Load MMIF Files into Tab 3")
+        self.btn_load_route_c.clicked.connect(self._on_load_route_c_clicked)
+        lc.addWidget(self.btn_load_route_c)
+        lc.addStretch()
+        self.met_stack.addWidget(page_c)
 
+        # Shared log panel
         self.txt_met_log = QTextEdit()
         self.txt_met_log.setReadOnly(True)
         self.txt_met_log.setFontFamily("Consolas")
-        self.txt_met_log.setPlaceholderText("Meteorological QA/QC audit logs and error pointers will appear here...")
+        self.txt_met_log.setMinimumHeight(140)
+        self.txt_met_log.setPlaceholderText("AERMET QA report, messages, missing/calm percentages will appear here...")
         layout.addWidget(self.txt_met_log)
 
     def _get_selected_cloud_unit(self) -> str:
-        idx = self.combo_cloud_unit.currentIndex()
-        mapping = {0: "auto", 1: "tenths", 2: "oktas", 3: "percent"}
-        return mapping.get(idx, "auto")
+        mapping = {0: "tenths", 1: "oktas", 2: "percent"}
+        return mapping.get(self.combo_cloud_unit.currentIndex(), "tenths")
 
     def _get_selected_hour_convention(self) -> str:
-        idx = self.combo_hour_conv.currentIndex()
-        return "start_of_hour" if idx == 1 else "end_of_hour"
+        return "start_of_hour" if self.combo_hour_conv.currentIndex() == 1 else "end_of_hour"
+
+    @staticmethod
+    def _parse_optional_float(widget: Any) -> Optional[float]:
+        text = widget.text().strip()
+        if not text:
+            return None
+        return float(text)
+
+    @staticmethod
+    def _parse_optional_int(widget: Any) -> Optional[int]:
+        text = widget.text().strip()
+        if not text:
+            return None
+        return int(text)
+
+    def _show_met_inspection(self, res: Dict[str, Any]):
+        self.txt_met_log.clear()
+        self.txt_met_log.append(f"Route: {res.get('route')} | OK: {res.get('ok')}")
+        if res.get("period"):
+            self.txt_met_log.append(f"Period: {res['period'].get('description')} (complete years={res['period'].get('complete_years')})")
+        if res.get("header"):
+            h = res["header"]
+            self.txt_met_log.append(
+                f"Header: VERSION={h.get('version') or 'N/A'}, SF_ID={h.get('sf_id')}, "
+                f"UA_ID={h.get('ua_id')}, OS_ID={h.get('os_id')}"
+            )
+        if res.get("stats"):
+            st = res["stats"]
+            self.txt_met_log.append(
+                f"Calm hours: {st['calm_hours']}/{st['total_hours']} ({st['calm_pct']:.2f}%) | "
+                f"Missing WS: {st['missing_ws_hours']} ({st['missing_ws_pct']:.2f}%) | "
+                f"Missing Temp: {st['missing_temp_hours']} ({st['missing_temp_pct']:.2f}%)"
+            )
+        if res.get("onsite_qa_report"):
+            self.txt_met_log.append("\n" + res["onsite_qa_report"])
+        if res.get("message_counts"):
+            self.txt_met_log.append(f"\nAERMET message counts: {res['message_counts']}")
+        for m in res.get("messages", [])[:40]:
+            self.txt_met_log.append(f"  [{m.get('severity')}] {m.get('formatted')}")
+        for w in res.get("warnings", []):
+            self.txt_met_log.append(f"[WARNING] {w}")
+        for e in res.get("errors", []):
+            self.txt_met_log.append(f"[ERROR] {e}")
+
+    def _on_load_route_a_clicked(self):
+        res = inspect_existing_met_files(
+            self.fw_aermet_sfc_a.filePath().strip(),
+            self.fw_aermet_pfl_a.filePath().strip(),
+            source_type="AERMET",
+        )
+        self._show_met_inspection(res)
+        if res.get("ok"):
+            self.fw_sfc.setFilePath(res["sfc_path"])
+            self.fw_pfl.setFilePath(res["pfl_path"])
+            self.txt_met_log.append("\nLoaded into Tab 3 (DEM & Run).")
+        else:
+            QMessageBox.critical(self, "Invalid AERMET Files", "\n".join(res.get("errors", [])))
+
+    def _on_load_route_c_clicked(self):
+        res = validate_mmif_files(
+            self.fw_mmif_sfc.filePath().strip(),
+            self.fw_mmif_pfl.filePath().strip(),
+            surface_station_id=self.txt_mmif_sf_id.text().strip() or "MMIF",
+            upper_air_station_id=self.txt_mmif_ua_id.text().strip() or "MMIF",
+        )
+        self._show_met_inspection(res)
+        if res.get("ok"):
+            self.fw_sfc.setFilePath(res["sfc_path"])
+            self.fw_pfl.setFilePath(res["pfl_path"])
+            self.txt_met_log.append("\nLoaded MMIF files into Tab 3 (DEM & Run).")
+        else:
+            QMessageBox.critical(self, "Invalid MMIF Files", "\n".join(res.get("errors", [])))
 
     def _on_validate_met_clicked(self):
-        """Run standalone QA/QC audit on meteorological Excel file and display findings."""
-        from .core.met_converter import validate_met_excel
         xlsx_path = self.fw_excel.filePath().strip()
         if not xlsx_path or not os.path.isfile(xlsx_path):
-            QMessageBox.warning(self, "Invalid Input", "Please select a valid meteorological Excel file (.xlsx).")
+            QMessageBox.warning(self, "Invalid Input", "Please select a valid on-site Excel file (.xlsx).")
             return
-
-        c_unit = self._get_selected_cloud_unit()
-        h_conv = self._get_selected_hour_convention()
         self.txt_met_log.clear()
-        self.txt_met_log.append(f"Running Meteorological QA/QC Audit: {Path(xlsx_path).name} (Cloud Units: {c_unit}, Hour Convention: {h_conv})...\n")
         try:
-            report = validate_met_excel(xlsx_path, cloud_unit=c_unit, hour_convention=h_conv)
+            _, report = validate_onsite_excel(
+                xlsx_path,
+                hour_convention=self._get_selected_hour_convention(),
+                cloud_unit=self._get_selected_cloud_unit(),
+            )
             self.txt_met_log.append(report.summary_text())
-
-            if not report.is_valid:
-                QMessageBox.warning(
-                    self,
-                    "Met Data Issues Detected",
-                    f"Found {len(report.fatal_errors)} fatal error(s) and {len(report.warnings)} warning(s).\n\n"
-                    f"Check the log panel below for exact Excel row numbers and recommendations.",
-                )
-            elif report.warnings:
-                QMessageBox.information(
-                    self,
-                    "Met Data Audit Complete",
-                    f"Data is physically valid for AERMOD with {len(report.warnings)} warning(s) or auto-corrections.\n"
-                    f"See log panel for details.",
-                )
-            else:
-                QMessageBox.information(
-                    self,
-                    "Met Data Audit Passed",
-                    f"Clean dataset! All {report.total_rows} hourly records passed physical validity checks.",
-                )
         except Exception as exc:
-            self.txt_met_log.append(f"ERROR: {exc}")
-            QMessageBox.critical(self, "Audit Error", str(exc))
+            self.txt_met_log.append(str(exc))
+            QMessageBox.warning(self, "On-Site Excel QA Issues", str(exc)[:600])
 
-    def _on_generate_met_clicked(self):
-        from .core.met_converter import MetValidationError
-        xlsx_path = self.fw_excel.filePath().strip()
-        out_folder = self.fw_met_out.filePath().strip()
-        lat = self.spin_lat.value()
-        lon = self.spin_lon.value()
-        c_unit = self._get_selected_cloud_unit()
-        h_conv = self._get_selected_hour_convention()
+    def _read_site_char_table(self) -> Tuple[List[Tuple[float, float]], List[Tuple[int, int, float, float, float]]]:
+        sectors_map: Dict[int, Tuple[float, float]] = {}
+        records: List[Tuple[int, int, float, float, float]] = []
+        for r in range(self.tbl_site_char.rowCount()):
+            vals = [
+                (self.tbl_site_char.item(r, c).text().strip() if self.tbl_site_char.item(r, c) else "")
+                for c in range(7)
+            ]
+            if not any(vals):
+                continue
+            if not all(vals):
+                raise ValueError(f"SITE_CHAR table row {r + 1} has blank cells; all 7 columns are required.")
+            p_i = int(vals[0])
+            s_i = int(vals[1])
+            s_start, s_end = float(vals[2]), float(vals[3])
+            alb, bow, z0 = float(vals[4]), float(vals[5]), float(vals[6])
+            sectors_map[s_i] = (s_start, s_end)
+            records.append((p_i, s_i, alb, bow, z0))
+        sectors = [sectors_map[k] for k in sorted(sectors_map)]
+        return sectors, records
 
-        if not xlsx_path or not os.path.isfile(xlsx_path):
-            QMessageBox.warning(self, "Invalid Input", "Please select a valid meteorological Excel file (.xlsx).")
-            return
-        if not out_folder:
-            QMessageBox.warning(self, "Invalid Folder", "Please choose an output folder for .sfc and .pfl files.")
-            return
-
-        self.txt_met_log.clear()
+    def _on_run_aermet_clicked(self):
         try:
-            self.txt_met_log.append(f"Starting met conversion: {Path(xlsx_path).name} (Cloud Units: {c_unit}, Hour Convention: {h_conv})...")
-            result = excel_to_sfc_pfl(
-                xlsx_path=xlsx_path,
-                out_dir=out_folder,
-                lat=lat,
-                lon=lon,
-                site_name="SITE",
-                cloud_unit=c_unit,
-                hour_convention=h_conv,
-            )
-            sfc_file = result[0]
-            pfl_file = result[1]
-            report = getattr(result, "report", None)
+            bin_dir = self.fw_bin.filePath().strip() if hasattr(self, "fw_bin") else ""
+            aersurf = self.fw_aersurf.filePath().strip() or None
+            sectors, sc_records = ([], []) if aersurf else self._read_site_char_table()
+            kwargs: Dict[str, Any] = {
+                "bin_dir": bin_dir,
+                "output_dir": self.fw_met_out.filePath().strip(),
+                "start_date": self.txt_met_start.text().strip(),
+                "end_date": self.txt_met_end.text().strip(),
+                "upper_air_file": self.fw_ua_file.filePath().strip(),
+                "upper_air_format": self.combo_ua_fmt.currentText(),
+                "upper_air_station_id": self.txt_ua_id.text().strip(),
+                "upper_air_lat": self._parse_optional_float(self.txt_ua_lat),
+                "upper_air_lon": self._parse_optional_float(self.txt_ua_lon),
+                "upper_air_elevation_m": self._parse_optional_float(self.txt_ua_elev),
+                "gmt_to_lst_adj": self.combo_gmt_offset.currentData(),
+                "surface_file": self.fw_sf_file.filePath().strip() or None,
+                "surface_format": self.combo_sf_fmt.currentText(),
+                "surface_station_id": self.txt_sf_id.text().strip() or None,
+                "surface_lat": self._parse_optional_float(self.txt_sf_lat),
+                "surface_lon": self._parse_optional_float(self.txt_sf_lon),
+                "surface_elevation_m": self._parse_optional_float(self.txt_sf_elev),
+                "surface_anemometer_height_m": self._parse_optional_float(self.txt_sf_anem_h),
+                "surface_time_adjustment": self._parse_optional_int(self.txt_sf_tadj),
+                "onsite_excel_path": self.fw_excel.filePath().strip() or None,
+                "onsite_station_id": self.txt_os_id.text().strip() or None,
+                "onsite_lat": self._parse_optional_float(self.txt_os_lat),
+                "onsite_lon": self._parse_optional_float(self.txt_os_lon),
+                "onsite_elevation_m": self._parse_optional_float(self.txt_os_elev),
+                "onsite_wind_height_m": self._parse_optional_float(self.txt_os_wind_h),
+                "onsite_temp_height_m": self._parse_optional_float(self.txt_os_temp_h),
+                "onsite_threshold_ms": self._parse_optional_float(self.txt_os_thresh),
+                "onsite_hour_convention": self._get_selected_hour_convention(),
+                "onsite_cloud_unit": self._get_selected_cloud_unit(),
+                "site_char_frequency": self.combo_sc_freq.currentText(),
+                "site_char_sectors": sectors,
+                "site_char_records": sc_records,
+                "surface_char_source": self.txt_sc_source.text().strip(),
+                "aersurf_file": aersurf,
+                "adj_ustar": self.chk_adj_ustar.isChecked(),
+            }
+        except ValueError as exc:
+            QMessageBox.critical(self, "Invalid AERMET Input", str(exc))
+            return
 
-            if report:
-                self.txt_met_log.append(report.summary_text() + "\n")
+        self.btn_gen_met.setEnabled(False)
+        self.btn_gen_met.setText("Running AERMET...")
+        self.txt_met_log.clear()
+        self.txt_met_log.append("Starting EPA AERMET (Stage 1 + METPREP) in background worker...")
 
-            msg = (
-                f"✅ Conversion Complete!\n"
-                f"- Surface file (.sfc): {sfc_file}\n"
-                f"- Profile file (.pfl): {pfl_file}\n"
-                f"Auto-populated paths into Tab 3 (DEM & Run)."
+        if HAS_GUI and hasattr(QThread, "start"):
+            self._aermet_worker = AermetExecutionThread(kwargs)
+            self._aermet_worker.finished_signal.connect(self._handle_aermet_result)
+            self._aermet_worker.error_signal.connect(
+                lambda err: self._handle_aermet_result({"ok": False, "route": "AERMET", "warnings": [], "errors": [err]})
             )
-            self.txt_met_log.append(msg)
-            # Auto-fill Tab 3 pickers
-            self.fw_sfc.setFilePath(str(sfc_file))
-            self.fw_pfl.setFilePath(str(pfl_file))
-            self.tabs.setCurrentIndex(1)  # Advance to Sources tab
+            self._aermet_worker.start()
+        else:
+            res = run_aermet_workflow(**kwargs)
+            self._handle_aermet_result(res)
 
-        except MetValidationError as mve:
-            self.txt_met_log.append(mve.report.summary_text())
-            QMessageBox.critical(
-                self,
-                "Meteorological Data Error",
-                f"AERMOD conversion halted: Found {len(mve.errors)} fatal error(s) in Excel.\n\n"
-                f"The log panel below highlights the EXACT Excel row numbers, invalid values, "
-                f"and instructions to resolve them.",
-            )
-        except Exception as exc:
-            self.txt_met_log.append(f"\nERROR: {exc}")
-            QMessageBox.critical(self, "Met Conversion Error", str(exc))
+    def _handle_aermet_result(self, res: Dict[str, Any]):
+        self.btn_gen_met.setEnabled(True)
+        self.btn_gen_met.setText("Run EPA AERMET (Stage 1 + METPREP)")
+        self._show_met_inspection(res)
+        if res.get("ok"):
+            self.fw_sfc.setFilePath(res["sfc_path"])
+            self.fw_pfl.setFilePath(res["pfl_path"])
+            self.txt_met_log.append(f"\nRun folder: {res.get('run_dir')}\nAuto-populated Tab 3 (.sfc / .pfl).")
+        else:
+            QMessageBox.critical(self, "AERMET Failed", "\n".join(res.get("errors", []))[:800])
 
     # =========================================================================
     # Tab 2: Emission Sources Layer Management
