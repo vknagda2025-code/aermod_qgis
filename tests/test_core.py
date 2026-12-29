@@ -2399,3 +2399,136 @@ else:
     s3_text = Path(res["stage3_inp"]).read_text(encoding="utf-8")
     assert "METHOD     STABLEBL ADJ_U*" in s3_text
     assert any("E72" in e or "stage 3 failed" in e.lower() for e in res["errors"])
+
+
+# =============================================================================
+# Phase 4: Run Record Provenance & EPA Binary Version Tests
+# =============================================================================
+
+
+def test_run_record_sha256_and_version_mismatch_warning(tmp_path: Path):
+    """Verify run_record.json records commit, pyaermod version, hashes, and version mismatch warning."""
+    import json
+    from aermod_qgis.core.run_record import (
+        check_aermet_aermod_version_mismatch,
+        sha256_file,
+        write_run_record,
+    )
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    aermod_exe = fake_bin / "aermod"
+    aermod_exe.write_text("#!/bin/sh\necho 'Usage: AERMOD 26135'\n", encoding="ascii")
+    aermod_exe.chmod(0o755)
+    aermet_exe = fake_bin / "aermet"
+    aermet_exe.write_text("SYNTHETIC AERMET BIN", encoding="ascii")
+
+    sfc = tmp_path / "old_24142.sfc"
+    sfc.write_text(
+        "   21.150N   79.080E          UA_ID: 42867     SF_ID: 42867     OS_ID:          VERSION: 24142\n"
+        "24  1  1   1  1   -5.0  0.200 -9.000 -9.000 -999.   200.   50.0  0.100  1.00  0.15   3.00  180.0   10.0  293.0    2.0  0  0.00   50.  1013.  0  NAD  NS\n",
+        encoding="ascii",
+    )
+
+    assert check_aermet_aermod_version_mismatch("24142", "26135") is not None
+    assert check_aermet_aermod_version_mismatch("26135", "26135") is None
+
+    run_dir = tmp_path / "rec_run"
+    rec_path = write_run_record(
+        run_dir,
+        run_type="AERMOD",
+        ok=False,
+        bin_dir=fake_bin,
+        crs="EPSG:32644",
+        options={"pollutant": "PM10", "terrain_type": "FLAT"},
+        input_files={"sfc": sfc},
+        surface_char_source="User table 2025",
+        warnings=["Sample warning"],
+        errors=["Sample error"],
+        aermet_sfc_file=sfc,
+        probe_aermod=True,
+    )
+    assert rec_path.is_file()
+    data = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert data["schema_version"] == 1
+    assert data["run_type"] == "AERMOD"
+    assert data["pyaermod_version"] == "2.3.0"
+    assert data["crs"] == "EPSG:32644"
+    assert data["surface_char_source"] == "User table 2025"
+    assert data["plugin_commit"]  # inside git repo
+    assert data["epa_binaries"]["aermod"]["version"] == "26135"
+    assert data["epa_binaries"]["aermod"]["sha256"] == sha256_file(aermod_exe)
+    assert data["epa_binaries"]["aermet"]["version"] == "24142"
+    assert data["epa_binaries"]["aermet"]["sha256"] == sha256_file(aermet_exe)
+    assert data["input_files"]["sfc"]["sha256"] == sha256_file(sfc)
+    assert any("mismatch" in w.lower() for w in data["warnings"])
+
+
+def test_aermod_pipeline_writes_run_record_and_flags_mismatch(tmp_path: Path):
+    """Verify run_aermod_pipeline writes run_record.json and keeps input/output artifacts."""
+    import json, os, sys
+
+    if os.name == "nt":
+        pytest.skip("Fake POSIX shebang script not applicable on Windows")
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_py = tmp_path / "fake_aermod_ver.py"
+    fake_py.write_text(
+        "import pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('Usage: AERMOD 26135')\n"
+        "    sys.exit(0)\n"
+        "pathlib.Path('aermod.out').write_text(\n"
+        "    ' *** AERMOD - VERSION 26135 ***\\n'\n"
+        "    ' *** Message Summary : AERMOD Model Execution ***\\n'\n"
+        "    ' A Total of     1 Fatal Error Message(s)\\n'\n"
+        "    ' ******** FATAL ERROR MESSAGES ********\\n'\n"
+        "    '    CO E100 SYNTAX   : Synthetic error\\n',\n"
+        "    encoding='latin-1',\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    fake_exe = fake_bin / "aermod"
+    fake_exe.write_text(f'#!/bin/sh\nexec {sys.executable} {fake_py} "$@"\n', encoding="utf-8")
+    fake_exe.chmod(0o755)
+
+    sfc = tmp_path / "old.sfc"
+    sfc.write_text(
+        "   21.150N   79.080E          UA_ID: 42867     SF_ID: 42867     OS_ID:          VERSION: 24142\n"
+        "24  1  1   1  1   -5.0  0.200 -9.000 -9.000 -999.   200.   50.0  0.100  1.00  0.15   3.00  180.0   10.0  293.0    2.0  0  0.00   50.  1013.  0  NAD  NS\n",
+        encoding="ascii",
+    )
+    pfl = tmp_path / "old.pfl"
+    pfl.write_text("24  1  1  1  10.0  1  180.0  3.0  293.0  99.0  99.0\n", encoding="ascii")
+
+    res = run_aermod_pipeline(
+        sources_geojson_dict={
+            "crs": "EPSG:32644",
+            "POINT": [{
+                "source_id": "S1", "x": 500000.0, "y": 2300000.0,
+                "emis_rate": 1.0, "release_h": 30.0, "temp_k": 400.0,
+                "exit_vel": 10.0, "diam_m": 1.0, "base_elev": 0.0,
+            }],
+        },
+        sfc_path=sfc,
+        pfl_path=pfl,
+        dem_path=None,
+        output_dir=tmp_path / "runs",
+        bin_dir=fake_bin,
+        terrain_type="FLAT",
+    )
+    assert res["ok"] is False
+    assert res.get("run_record_path")
+    rec_path = Path(res["run_record_path"])
+    assert rec_path.is_file()
+    run_dir = Path(res["run_dir"])
+    assert (run_dir / "aermod.inp").is_file()
+    assert (run_dir / "aermod.out").is_file()
+    assert (run_dir / "old.sfc").is_file()
+    assert (run_dir / "old.pfl").is_file()
+    assert any("mismatch" in w.lower() for w in res["warnings"])
+    data = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert data["epa_binaries"]["aermod"]["version"] == "26135"
+    assert data["epa_binaries"]["aermet"]["version"] == "24142"
+    assert any("mismatch" in w.lower() for w in data["warnings"])

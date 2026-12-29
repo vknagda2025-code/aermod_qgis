@@ -1318,6 +1318,54 @@ def run_aermet_workflow(
         for k, v in sr["message_counts"].items():
             combined_counts[k] = combined_counts.get(k, 0) + int(v)
 
+    def _finalize_aermet(payload: Dict[str, Any]) -> Dict[str, Any]:
+        from .run_record import write_run_record
+        rec_inputs: Dict[str, Optional[Union[str, Path]]] = {
+            "upper_air": ua_path,
+            "stage1_inp": run_dir / "stage1.inp" if (run_dir / "stage1.inp").is_file() else None,
+            "stage3_inp": run_dir / "stage3.inp" if (run_dir / "stage3.inp").is_file() else None,
+        }
+        if sf_path is not None:
+            rec_inputs["surface"] = sf_path
+        if onsite_excel_path:
+            rec_inputs["onsite_excel"] = onsite_excel_path
+        if surf_char_cfg.get("mode") == "AERSURF":
+            rec_inputs["aersurf_file"] = surf_char_cfg.get("aersurf_file")
+        sfc_p = run_dir / "aermod.sfc"
+        out_p = run_dir / "stage3.out" if (run_dir / "stage3.out").is_file() else (run_dir / "stage1.out")
+        rec_path = write_run_record(
+            run_dir,
+            run_type="AERMET",
+            ok=bool(payload.get("ok")),
+            bin_dir=bin_dir,
+            crs=None,
+            options={
+                "start_date": str(start_date),
+                "end_date": str(end_date),
+                "upper_air_format": ua_fmt,
+                "surface_format": sf_fmt if has_surface else None,
+                "gmt_to_lst_adj": ua_tadjust,
+                "surface_time_adjustment": sf_tadjust,
+                "onsite_hour_convention": onsite_hour_convention if has_onsite else None,
+                "adj_ustar": bool(adj_ustar),
+                "surface_char_mode": surf_char_cfg.get("mode"),
+            },
+            input_files=rec_inputs,
+            surface_char_source=surf_char_cfg.get("source_of_values", ""),
+            warnings=payload.get("warnings", []),
+            errors=payload.get("errors", []),
+            aermet_sfc_file=sfc_p if sfc_p.is_file() else None,
+            aermet_out_file=out_p if out_p.is_file() else None,
+            probe_aermod=False,
+            extra={
+                "message_counts": payload.get("message_counts"),
+                "missing_pct": payload.get("missing_pct"),
+                "calm_pct": payload.get("calm_pct"),
+            },
+        )
+        payload["run_record_path"] = str(rec_path)
+        return payload
+
     failed = [r for r in run_results if not r.success]
     if failed or len(run_results) < 2:
         run_errors = [
@@ -1326,7 +1374,7 @@ def run_aermet_workflow(
         ]
         if not run_errors:
             run_errors.append("AERMET pipeline did not complete both Stage 1 and METPREP.")
-        return {
+        return _finalize_aermet({
             "ok": False,
             "route": "AERMET",
             "run_dir": str(run_dir),
@@ -1341,14 +1389,14 @@ def run_aermet_workflow(
             "surface_char_source": surf_char_cfg.get("source_of_values", ""),
             "warnings": warnings,
             "errors": run_errors,
-        }
+        })
 
     sfc_out = run_dir / "aermod.sfc"
     pfl_out = run_dir / "aermod.pfl"
     inspected = inspect_existing_met_files(sfc_out, pfl_out, source_type="AERMET")
     warnings.extend(inspected.get("warnings", []))
 
-    return {
+    return _finalize_aermet({
         "ok": inspected["ok"],
         "route": "AERMET",
         "run_dir": str(run_dir),
@@ -1371,4 +1419,4 @@ def run_aermet_workflow(
         "surface_char_source": surf_char_cfg.get("source_of_values", ""),
         "warnings": warnings,
         "errors": inspected.get("errors", []),
-    }
+    })

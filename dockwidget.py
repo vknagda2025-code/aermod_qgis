@@ -474,6 +474,8 @@ class AermodDockWidget(QDockWidget):
             self.txt_met_log.append(f"[WARNING] {w}")
         for e in res.get("errors", []):
             self.txt_met_log.append(f"[ERROR] {e}")
+        if res.get("run_record_path"):
+            self.txt_met_log.append(f"\nRun record: {res['run_record_path']}")
 
     def _on_load_route_a_clicked(self):
         res = inspect_existing_met_files(
@@ -1108,6 +1110,15 @@ class AermodDockWidget(QDockWidget):
                 f"warn={summary.get('warning_count')}, "
                 f"info={summary.get('informational_count')}"
             )
+        bins = res.get("epa_binaries") or {}
+        if bins:
+            ver_parts = [
+                f"{name}={info.get('version') or ('found' if info.get('found') else 'missing')}"
+                for name, info in bins.items()
+            ]
+            self.txt_run_log.append(f"{indent}EPA binaries: {', '.join(ver_parts)}")
+        if res.get("run_record_path"):
+            self.txt_run_log.append(f"{indent}Run record: {res['run_record_path']}")
 
     def _prompt_base_elev_conflicts(self, conflicts: List[Dict[str, Any]]) -> bool:
         lines = "\n".join(

@@ -55,6 +55,14 @@ from .terrain_prep import (
     run_aermap_for_project,
 )
 
+from .run_record import (
+    check_aermet_aermod_version_mismatch,
+    get_plugin_commit,
+    inspect_epa_binaries,
+    sha256_file,
+    write_run_record,
+)
+
 __all__ = [
     "SCHEMAS",
     "SOURCE_TYPES",
@@ -93,4 +101,9 @@ __all__ = [
     "inspect_and_validate_dem",
     "prepare_dem_with_gdal",
     "run_aermap_for_project",
+    "check_aermet_aermod_version_mismatch",
+    "get_plugin_commit",
+    "inspect_epa_binaries",
+    "sha256_file",
+    "write_run_record",
 ]

@@ -1449,6 +1449,74 @@ def run_aermod_pipeline(
     shutil.copy2(sfc_file, dest_sfc)
     shutil.copy2(pfl_file, dest_pfl)
 
+    # Helper to persist run_record.json and surface AERMET/AERMOD version mismatch warnings
+    def _finalize(payload: Dict[str, Any]) -> Dict[str, Any]:
+        from .run_record import (
+            check_aermet_aermod_version_mismatch,
+            inspect_epa_binaries,
+            write_run_record,
+        )
+        out_p = payload.get("out_file") or (run_dir / "aermod.out")
+        aermap_out_p = run_dir / "aermap.out"
+        should_probe = (not Path(out_p).is_file()) and (not bool(payload.get("cancelled")))
+        bins = inspect_epa_binaries(
+            bin_dir,
+            probe_aermod=should_probe,
+            aermod_out_file=out_p if Path(out_p).is_file() else None,
+            aermet_sfc_file=dest_sfc if dest_sfc.is_file() else None,
+            aermap_out_file=aermap_out_p if aermap_out_p.is_file() else None,
+        )
+        mismatch = check_aermet_aermod_version_mismatch(
+            bins["aermet"]["version"], bins["aermod"]["version"]
+        )
+        if mismatch and mismatch not in payload["warnings"]:
+            payload["warnings"].append(mismatch)
+        rec_inputs: Dict[str, Optional[Union[str, Path]]] = {
+            "sfc": sfc_file,
+            "pfl": pfl_file,
+            "aermod_inp": inp_path if inp_path.is_file() else None,
+        }
+        if dem_path:
+            rec_inputs["dem"] = dem_path
+        if (run_dir / "aermap.inp").is_file():
+            rec_inputs["aermap_inp"] = run_dir / "aermap.inp"
+        rec_path = write_run_record(
+            run_dir,
+            run_type="AERMOD",
+            ok=bool(payload.get("ok")),
+            bin_dir=bin_dir,
+            crs=crs_name,
+            options={
+                "pollutant": str(pollutant),
+                "avg_time": str(avg_time),
+                "terrain_type": terrain_clean,
+                "regulatory_default": bool(regulatory_default),
+                "non_default_options": list(non_default_options),
+                "grid_spacing": float(grid_spacing),
+                "grid_radius": float(grid_radius),
+                "base_elev_choices": base_elev_choices,
+                "dem_margin_m": float(dem_margin_m),
+            },
+            input_files=rec_inputs,
+            surface_char_source=None,
+            warnings=payload.get("warnings", []),
+            errors=payload.get("errors", []),
+            aermod_out_file=out_p if Path(out_p).is_file() else None,
+            aermet_sfc_file=dest_sfc if dest_sfc.is_file() else None,
+            aermap_out_file=aermap_out_p if aermap_out_p.is_file() else None,
+            probe_aermod=should_probe,
+            precomputed_binaries=bins,
+            extra={
+                "aermod_result": payload.get("aermod_result"),
+                "aermap_result": payload.get("aermap_result"),
+                "dem_info": payload.get("dem_info"),
+                "group_results": payload.get("group_results"),
+            },
+        )
+        payload["run_record_path"] = str(rec_path)
+        payload["epa_binaries"] = bins
+        return payload
+
     # 5. Build AERMODProject ONCE (shared by AERMAP and AERMOD)
     inp_path = run_dir / "aermod.inp"
     try:
@@ -1466,9 +1534,9 @@ def run_aermod_pipeline(
         )
     except Exception as exc:
         errors.append(f"Failed to build AERMODProject: {exc}")
-        return _base_result(
+        return _finalize(_base_result(
             run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
-        )
+        ))
 
     # 5b. Run AERMAP when ELEVATED, updating the SAME AERMODProject in place
     aermap_summary: Optional[Dict[str, Any]] = None
@@ -1490,21 +1558,21 @@ def run_aermod_pipeline(
             )
         except Exception as exc:
             errors.append(f"AERMAP preprocessing failed: {exc}")
-            return _base_result(
+            return _finalize(_base_result(
                 run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
-            )
+            ))
 
         warnings.extend(aermap_res.get("warnings", []))
         dem_info = aermap_res.get("dem_info")
         aermap_summary = aermap_res.get("aermap_result")
         if not aermap_res.get("ok"):
             errors.extend(aermap_res.get("errors", []))
-            return _base_result(
+            return _finalize(_base_result(
                 run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
                 dem_info=dem_info,
                 aermap_result=aermap_summary,
                 aermap_inp=aermap_res.get("aermap_inp"),
-            )
+            ))
 
         conflicts = aermap_res.get("base_elev_conflicts", [])
         if conflicts:
@@ -1513,33 +1581,33 @@ def run_aermod_pipeline(
                     "One or more source base_elev values differ from AERMAP elevations. "
                     "Choose whether to use AERMAP elevations or keep user-typed values."
                 )
-                return _base_result(
+                return _finalize(_base_result(
                     run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
                     needs_base_elev_choice=True,
                     base_elev_conflicts=conflicts,
                     dem_info=dem_info,
                     aermap_result=aermap_summary,
                     aermap_inp=aermap_res.get("aermap_inp"),
-                )
+                ))
             apply_base_elev_choices(project, conflicts, base_elev_choices)
 
     try:
         inp_path.write_text(project.to_aermod_input(), encoding="utf-8")
     except Exception as exc:
         errors.append(f"Failed to write aermod.inp: {exc}")
-        return _base_result(
+        return _finalize(_base_result(
             run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
             dem_info=dem_info,
             aermap_result=aermap_summary,
-        )
+        ))
 
     # 6. Check pre-cancel before launching binary
     if cancel_event is not None and cancel_event.is_set():
         errors.append("AERMOD execution was cancelled before starting.")
-        return _base_result(
+        return _finalize(_base_result(
             run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
             cancelled=True,
-        )
+        ))
 
     # 7. Run via pyaermod.runner.AERMODRunner.start() (pipe-safe, handles exit-code-0 fatals)
     runner = AERMODRunner(executable_path=aermod_bin)
@@ -1572,11 +1640,11 @@ def run_aermod_pipeline(
 
     if run_result.cancelled:
         errors.append("AERMOD execution was cancelled by user.")
-        return _base_result(
+        return _finalize(_base_result(
             run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
             cancelled=True,
             aermod_result=aermod_summary,
-        )
+        ))
 
     if not run_result.success:
         if run_result.fatal_messages:
@@ -1589,10 +1657,10 @@ def run_aermod_pipeline(
                 f"finished_successfully={run_result.finished_successfully}, "
                 f"fatal_count={run_result.fatal_count})."
             )
-        return _base_result(
+        return _finalize(_base_result(
             run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
             aermod_result=aermod_summary,
-        )
+        ))
 
     # 8. Parse .PLT outputs via pyaermod.aermod_outputs.read_plotfile
     _, _, group_mapping = _normalize_sources(sources_geojson_dict, pollutant=str(pollutant))
@@ -1609,10 +1677,10 @@ def run_aermod_pipeline(
 
     if not plt_all.is_file():
         errors.append("AERMOD finished without generating expected 'aermod_ALL.plt' output file.")
-        return _base_result(
+        return _finalize(_base_result(
             run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
             aermod_result=aermod_summary,
-        )
+        ))
 
     try:
         parse_plotfile_to_csv_and_geojson(
@@ -1624,10 +1692,10 @@ def run_aermod_pipeline(
         )
     except Exception as exc:
         errors.append(f"Failed to parse plotfile '{plt_all.name}': {exc}")
-        return _base_result(
+        return _finalize(_base_result(
             run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
             aermod_result=aermod_summary,
-        )
+        ))
     group_results["ALL"] = {
         "csv_path": str(csv_file),
         "contours_path": str(geojson_file),
@@ -1656,7 +1724,7 @@ def run_aermod_pipeline(
             except Exception as exc:
                 warnings.append(f"Could not parse plotfile for group '{clean_grp}': {exc}")
 
-    return _base_result(
+    return _finalize(_base_result(
         run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
         ok=True,
         out_file=run_result.output_file or str(run_dir / "aermod.out"),
@@ -1664,7 +1732,7 @@ def run_aermod_pipeline(
         aermod_result=aermod_summary,
         dem_info=dem_info,
         aermap_result=aermap_summary,
-    )
+    ))
 
 
 def run_multi_pollutant_pipeline(
