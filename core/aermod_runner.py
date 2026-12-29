@@ -1,46 +1,26 @@
-"""Pure Python AERMOD Pipeline Runner with Production-Grade Corrections.
+"""Thin pure-Python wrapper over pyaermod for AERMOD execution and output export.
 
-Key Capabilities:
-1. Strict Emission Units & Geometry Normalization:
-   - Converts total emission rate (g/s) to area-normalized rate (g/(s·m²)) for
-     LINE, AREAPOLY, and OPENPIT sources.
-   - Uses actual roadway width for LINE initial lateral dimension.
-   - Sets OPENPIT coordinates to the South-West (SW) corner as required by AERMOD.
-   - Supports pollutant-specific emission rates (emis_pm10, emis_pm25, emis_so2, emis_nox)
-     with graceful fallback to emis_rate.
-2. Pre-Run Validation & Readable Error Checks:
-   - Catches non-positive stack heights/diameters, negative emissions, invalid paths,
-     geographic degree CRSs (EPSG:4326), and empty source inventories BEFORE calling aermod.exe.
-   - Regex-based error parser extracts ONLY FATAL (E###) and WARNING (W###) messages,
-     preventing warnings like W481 from triggering false fatal alerts.
-3. Execution Integrity & DEM Handling:
-   - Wipes old output files before running to prevent false success.
-   - Checks binary exit codes (proc.returncode != 0).
-   - If DEM is specified without AERMAP preprocessor execution, enforces FLAT terrain
-     screening mode to avoid running ELEVATED with zero receptor heights.
-4. Source Groups (SRCGROUP) & Per-Group Contours:
-   - Tags sources by group (<= 8 chars, e.g. MINING, HAUL_RD, CHP, ALL).
-   - Generates SRCGROUP and per-group PLOTFILE lines in aermod.inp.
-   - Parses each group's .PLT into separate results_<GRP>.csv and contours_<GRP>.geojson.
-5. Multi-Pollutant Runs (Multi-Chem):
-   - Executes batch runs for PM10, PM2.5, SO2, NOx from the same geometry using
-     each pollutant's specific emission rate in clean subdirectories.
+Delegates all binary execution, progress/cancellation, exit-code-0 fatal
+detection, message parsing, surface period detection, and plotfile reading
+to pyaermod 2.3.0. Custom logic retained here is limited to:
+- Fixed-schema source normalization and total g/s -> g/(s*m^2) conversion
+  for LINE, AREAPOLY, and OPENPIT sources
+- Splitting bent roads into segments with unique <= 12-char IDs
+- Duplicate source ID and CRS checks
+- Matplotlib cs.allsegs contour polygon GeoJSON export
 
 CRITICAL: Pure Python module - DO NOT IMPORT qgis.core or PyQt.
 """
 
-import csv
 from datetime import datetime
 import json
 import math
-import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import threading
-import time
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+import uuid
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import matplotlib
 matplotlib.use("Agg")  # Headless non-GUI backend
@@ -63,6 +43,15 @@ from pyaermod import (
     SourceGroupDefinition,
     SourcePathway,
     Validator,
+)
+from pyaermod.aermet import read_surface_period
+from pyaermod.aermod_outputs import read_plotfile
+from pyaermod.runner import (
+    AERMODRun,
+    AERMODRunner,
+    AERMODRunResult,
+    parse_aermod_messages,
+    stop_active_runs,
 )
 
 from .schema import get_effective_emission_rate, validate_attributes
@@ -230,23 +219,6 @@ def _polygon_area(verts: Sequence[Tuple[float, float]]) -> float:
         area += verts[i][0] * verts[j][1]
         area -= verts[j][0] * verts[i][1]
     return abs(area) / 2.0
-
-
-def _detect_sfc_start_year(sfc_path_or_name: str) -> int:
-    """Inspect the first data line of a surface file to determine start year, fallback to current calendar year."""
-    try:
-        p = Path(sfc_path_or_name)
-        if p.is_file():
-            with open(p, "r", encoding="latin-1") as f:
-                header = f.readline()
-                data_line = f.readline()
-                parts = data_line.split()
-                if len(parts) >= 1 and parts[0].isdigit():
-                    yr = int(parts[0])
-                    return 2000 + yr if yr < 100 else yr
-    except Exception:
-        pass
-    return datetime.now().year
 
 
 def _filter_duplicate_vertices(pts: Sequence[Tuple[float, float]], min_dist: float = 0.01) -> List[Tuple[float, float]]:
@@ -942,7 +914,47 @@ def validate_aermod_pre_run(
     return is_valid, errors, warnings
 
 
-def generate_aermod_inp(
+def stop_all_runs() -> None:
+    """Stop every active background AERMOD run managed by pyaermod."""
+    stop_active_runs()
+
+
+def find_aermod_executable(bin_dir: Union[str, Path]) -> Optional[Path]:
+    """Locate aermod.exe or aermod inside the user-selected folder only."""
+    bin_directory = Path(bin_dir).resolve() if bin_dir else Path(".")
+    for cand in (bin_directory / "aermod.exe", bin_directory / "aermod"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _make_run_subdir(base_dir: Path) -> Path:
+    """Create a fresh empty subfolder for a single run (never deletes user files)."""
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = base_dir / f"run_{stamp}_{uuid.uuid4().hex[:6]}"
+    run_dir.mkdir(parents=True, exist_ok=False)
+    return run_dir
+
+
+def _format_aermod_messages(messages: Sequence[Any]) -> List[str]:
+    """Format pyaermod AERMODMessage objects as readable single-line strings."""
+    formatted: List[str] = []
+    for msg in messages:
+        pathway = f"{msg.pathway} " if getattr(msg, "pathway", "") else ""
+        formatted.append(f"{pathway}{msg}")
+    return formatted
+
+
+def _surface_station_ids(sfc_period: Any) -> Tuple[int, int]:
+    """Extract numeric surface/upper-air station IDs from SurfaceFilePeriod."""
+    sf_raw = str(getattr(sfc_period, "surface_station", "") or "").strip()
+    ua_raw = str(getattr(sfc_period, "upper_air_station", "") or "").strip()
+    sf_id = int(sf_raw) if sf_raw.isdigit() else 99999
+    ua_id = int(ua_raw) if ua_raw.isdigit() else 99999
+    return sf_id, ua_id
+
+
+def build_aermod_project(
     sources_data: Any,
     sfc_filename: str,
     pfl_filename: str,
@@ -950,25 +962,35 @@ def generate_aermod_inp(
     avg_time: Union[int, str] = 24,
     grid_spacing: float = 100.0,
     grid_radius: float = 1000.0,
-    terrain_type: str = "FLAT",
-    regulatory_default: bool = False,
+    terrain_type: str = "ELEVATED",
+    regulatory_default: bool = True,
     title: str = "AERMOD Dispersion Run",
     start_year: Optional[int] = None,
-) -> str:
-    """Generate a validated 5-pathway AERMOD input (.inp) string with Source Groups."""
+    sfc_path_for_period: Optional[Union[str, Path]] = None,
+    surface_station_id: Optional[int] = None,
+    upper_air_station_id: Optional[int] = None,
+) -> AERMODProject:
+    """Build a 5-pathway AERMODProject shared by AERMAP (Phase 2) and AERMOD.
+
+    Defaults to EPA regulatory default options (DFAULT) and ELEVATED terrain.
+    When ``start_year`` is omitted, reads the starting year directly from the
+    surface file via ``pyaermod.aermet.read_surface_period`` (never guesses).
+    """
     pyaermod_sources, bbox, group_mapping = _normalize_sources(sources_data, pollutant=pollutant)
     min_x, min_y, max_x, max_y = bbox
 
     # 1. Control Pathway
     pollutant_clean = clean_pollutant_id(pollutant)
     avg_str = str(avg_time).upper()
-    averaging_periods = [avg_str]
+    terrain_clean = str(terrain_type).strip().upper()
+    if terrain_clean not in ("ELEVATED", "FLAT", "FLATSRCS"):
+        raise ValueError(f"Unsupported terrain_type {terrain_type!r}; choose 'ELEVATED' or 'FLAT'.")
 
     cp = ControlPathway(
         title_one=title,
         pollutant_id=pollutant_clean,
-        averaging_periods=averaging_periods,
-        terrain_type=terrain_type,
+        averaging_periods=[avg_str],
+        terrain_type=terrain_clean,
         regulatory_default=regulatory_default,
     )
 
@@ -1002,16 +1024,38 @@ def generate_aermod_inp(
     )
     rp = ReceptorPathway(cartesian_grids=[grid])
 
-    # 4. Meteorology Pathway
-    if start_year is None:
-        start_year = _detect_sfc_start_year(sfc_filename)
+    # 4. Meteorology Pathway (period & station IDs via pyaermod.aermet.read_surface_period)
+    sf_id = surface_station_id
+    ua_id = upper_air_station_id
+    period_source = sfc_path_for_period if sfc_path_for_period is not None else sfc_filename
+    if start_year is None or sf_id is None or ua_id is None:
+        period_path = Path(period_source)
+        if period_path.is_file():
+            sfc_period = read_surface_period(period_path)
+            if start_year is None:
+                start_year = sfc_period.first_year
+            det_sf, det_ua = _surface_station_ids(sfc_period)
+            if sf_id is None:
+                sf_id = det_sf
+            if ua_id is None:
+                ua_id = det_ua
+        elif start_year is None:
+            raise FileNotFoundError(
+                f"Cannot determine meteorology start year: surface file not found at '{period_source}'. "
+                f"Provide a valid AERMET .sfc file or pass start_year explicitly."
+            )
+
+    if sf_id is None:
+        sf_id = 99999
+    if ua_id is None:
+        ua_id = 99999
 
     mp = MeteorologyPathway(
         surface_file=sfc_filename,
         profile_file=pfl_filename,
-        surface_station_id=99999,
-        upper_air_station_id=99999,
-        data_start_year=start_year,
+        surface_station_id=int(sf_id),
+        upper_air_station_id=int(ua_id),
+        data_start_year=int(start_year),
     )
 
     # 5. Output Pathway (Per-Group Plotfiles)
@@ -1028,111 +1072,39 @@ def generate_aermod_inp(
         plot_file_groups=plot_file_groups,
     )
 
-    project = AERMODProject(control=cp, sources=sp, receptors=rp, meteorology=mp, output=op)
+    return AERMODProject(control=cp, sources=sp, receptors=rp, meteorology=mp, output=op)
+
+
+def generate_aermod_inp(
+    sources_data: Any,
+    sfc_filename: str,
+    pfl_filename: str,
+    pollutant: str = "PM10",
+    avg_time: Union[int, str] = 24,
+    grid_spacing: float = 100.0,
+    grid_radius: float = 1000.0,
+    terrain_type: str = "ELEVATED",
+    regulatory_default: bool = True,
+    title: str = "AERMOD Dispersion Run",
+    start_year: Optional[int] = None,
+    sfc_path_for_period: Optional[Union[str, Path]] = None,
+) -> str:
+    """Generate a validated 5-pathway AERMOD input (.inp) string with Source Groups."""
+    project = build_aermod_project(
+        sources_data=sources_data,
+        sfc_filename=sfc_filename,
+        pfl_filename=pfl_filename,
+        pollutant=pollutant,
+        avg_time=avg_time,
+        grid_spacing=grid_spacing,
+        grid_radius=grid_radius,
+        terrain_type=terrain_type,
+        regulatory_default=regulatory_default,
+        title=title,
+        start_year=start_year,
+        sfc_path_for_period=sfc_path_for_period,
+    )
     return project.to_aermod_input()
-
-
-def extract_readable_aermod_errors(
-    out_dir: Union[str, Path],
-) -> Tuple[bool, List[str], List[str]]:
-    """Scan aermod.err and aermod.out to extract ONLY fatal and warning messages.
-
-    Uses strict regex patterns (E### vs W###) to avoid false fatal positives on warning strings.
-    """
-    directory = Path(out_dir).resolve()
-    fatal_lines: List[str] = []
-    warning_lines: List[str] = []
-
-    # 1. Check aermod.err first (most direct error listing)
-    err_file = directory / "aermod.err"
-    if err_file.is_file():
-        try:
-            with open(err_file, "r", encoding="latin-1", errors="replace") as f:
-                for line in f:
-                    s = line.strip()
-                    if not s or s.startswith("***"):
-                        continue
-                    # Match AERMOD error pattern: pathway prefix + E### or ERROR:
-                    # Require pathway prefix (CO|SO|RE|ME|OU|TG|CA|MX|EV|AP) so source IDs like E101 are not matched
-                    is_fatal = bool(
-                        re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA|MX|EV|AP)\s+E\d{3}\b", s)
-                        or "FATAL ERROR" in s.upper()
-                        or s.startswith("ERROR:")
-                        or s.startswith("*   ERROR:")
-                    )
-                    is_warning = bool(
-                        re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA|MX|EV|AP)\s+W\d{3}\b", s)
-                        or "WARNING" in s.upper()
-                    )
-                    if is_fatal:
-                        if s not in fatal_lines:
-                            fatal_lines.append(s)
-                    elif is_warning:
-                        if s not in warning_lines:
-                            warning_lines.append(s)
-        except Exception:
-            pass
-
-    # 2. Check aermod.out summary blocks and verify successful completion
-    out_file = directory / "aermod.out"
-    if out_file.is_file():
-        try:
-            with open(out_file, "r", encoding="latin-1", errors="replace") as f:
-                content = f.read()
-
-            # Verify if AERMOD finished successfully
-            completed_successfully = "AERMOD FINISHES SUCCESSFULLY" in content.upper()
-
-            # Find Fatal Error section
-            fatal_match = re.search(
-                r"\*\*\* FATAL ERROR MESSAGES \*\*\*(.*?)(?=\*\*\*|\Z)", content, re.DOTALL | re.IGNORECASE
-            )
-            if fatal_match:
-                for line in fatal_match.group(1).splitlines():
-                    cleaned = line.strip()
-                    if cleaned and not cleaned.startswith("***") and cleaned not in fatal_lines:
-                        fatal_lines.append(cleaned)
-
-            # Find Warning section
-            warn_match = re.search(
-                r"\*\*\* WARNING MESSAGES \*\*\*(.*?)(?=\*\*\*|\Z)", content, re.DOTALL | re.IGNORECASE
-            )
-            if warn_match:
-                for line in warn_match.group(1).splitlines():
-                    cleaned = line.strip()
-                    if cleaned and not cleaned.startswith("***") and cleaned not in warning_lines:
-                        warning_lines.append(cleaned)
-
-            for line in content.splitlines():
-                s = line.strip()
-                if not s or s.startswith("***") or s.startswith("---"):
-                    continue
-                if (
-                    re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA|MX|EV|AP)\s+E\d{3}\b", s)
-                    or s.startswith("*   ERROR:")
-                    or s.startswith("ERROR:")
-                ):
-                    if s not in fatal_lines:
-                        fatal_lines.append(s)
-                elif re.search(r"\b(?:CO|SO|RE|ME|OU|TG|CA|MX|EV|AP)\s+W\d{3}\b", s):
-                    if s not in warning_lines and s not in fatal_lines:
-                        warning_lines.append(s)
-
-            # If AERMOD did not finish successfully and no specific error line was matched,
-            # record a fatal error pointing to incomplete execution
-            if not completed_successfully and len(fatal_lines) == 0:
-                fatal_lines.append(
-                    "AERMOD did not finish successfully: completion message 'AERMOD Finishes Successfully' not found in aermod.out."
-                )
-        except Exception:
-            pass
-    else:
-        fatal_lines.append(
-            "AERMOD output file 'aermod.out' was not generated. The simulation aborted or failed to execute."
-        )
-
-    has_fatal = len(fatal_lines) > 0
-    return has_fatal, fatal_lines, warning_lines
 
 
 def parse_plotfile_to_csv_and_geojson(
@@ -1142,7 +1114,7 @@ def parse_plotfile_to_csv_and_geojson(
     crs_name: str = "EPSG:32644",
     group_name: str = "ALL",
 ) -> Tuple[Path, Path]:
-    """Parse an AERMOD .PLT file into results.csv and contours.geojson for a source group."""
+    """Parse an AERMOD .PLT file via pyaermod.aermod_outputs.read_plotfile into CSV and contour GeoJSON."""
     plt_file = Path(plt_path).resolve()
     csv_file = Path(csv_out_path).resolve()
     geojson_file = Path(geojson_out_path).resolve()
@@ -1150,35 +1122,30 @@ def parse_plotfile_to_csv_and_geojson(
     if not plt_file.is_file():
         raise FileNotFoundError(f"Plot file not found: {plt_file}")
 
-    rows: List[Dict[str, Any]] = []
-    with open(plt_file, "r", encoding="latin-1", errors="replace") as f:
-        for line in f:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("*"):
-                continue
-            parts = stripped.split()
-            if len(parts) >= 3:
-                try:
-                    x = float(parts[0])
-                    y = float(parts[1])
-                    conc = float(parts[2])
-                    rank = parts[8] if len(parts) > 8 else "1ST"
-                    date_val = parts[10] if len(parts) > 10 else ""
-                    rows.append({
-                        "x": x,
-                        "y": y,
-                        "max_conc": conc,
-                        "rank": rank,
-                        "date": date_val,
-                        "group": group_name,
-                    })
-                except (ValueError, IndexError):
-                    continue
-
-    if not rows:
+    aux_res = read_plotfile(plt_file)
+    if aux_res.n_records == 0:
         raise ValueError(f"No valid receptor concentration records found in '{plt_file}'")
 
-    df = pd.DataFrame(rows)
+    raw_df = aux_res.to_dataframe()
+    conc_col = aux_res.concentration_column
+    if conc_col is None or "X" not in raw_df.columns or "Y" not in raw_df.columns:
+        raise ValueError(
+            f"Plot file '{plt_file}' is missing expected X/Y/concentration columns "
+            f"(found: {aux_res.column_names})"
+        )
+
+    rank_label = f"{aux_res.header.rank}" if aux_res.header.rank is not None else "1ST"
+    df = pd.DataFrame({
+        "x": pd.to_numeric(raw_df["X"], errors="coerce"),
+        "y": pd.to_numeric(raw_df["Y"], errors="coerce"),
+        "max_conc": pd.to_numeric(raw_df[conc_col], errors="coerce"),
+        "rank": raw_df["RANK"].astype(str) if "RANK" in raw_df.columns else rank_label,
+        "date": raw_df["DATE"].astype(str) if "DATE" in raw_df.columns else "",
+        "group": raw_df["GRP"].astype(str) if "GRP" in raw_df.columns else group_name,
+    }).dropna(subset=["x", "y", "max_conc"])
+
+    if df.empty:
+        raise ValueError(f"No numeric receptor concentration records found in '{plt_file}'")
 
     # 1. Write results.csv
     csv_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1257,6 +1224,34 @@ def parse_plotfile_to_csv_and_geojson(
     return csv_file, geojson_file
 
 
+def _base_result(
+    run_dir: Path,
+    warnings: List[str],
+    errors: List[str],
+    terrain_type: str,
+    regulatory_default: bool,
+    non_default_options: List[str],
+    **extra: Any,
+) -> Dict[str, Any]:
+    """Construct a consistent pipeline result dictionary."""
+    payload: Dict[str, Any] = {
+        "ok": False,
+        "run_dir": str(run_dir),
+        "out_file": str(run_dir / "aermod.out"),
+        "csv_path": str(run_dir / "results.csv"),
+        "contours_path": str(run_dir / "contours.geojson"),
+        "group_results": {},
+        "inp_path": str(run_dir / "aermod.inp"),
+        "terrain_type": terrain_type,
+        "regulatory_default": regulatory_default,
+        "non_default_options": non_default_options,
+        "warnings": warnings,
+        "errors": errors,
+    }
+    payload.update(extra)
+    return payload
+
+
 def run_aermod_pipeline(
     sources_geojson_dict: Any,
     sfc_path: Union[str, Path],
@@ -1268,12 +1263,24 @@ def run_aermod_pipeline(
     avg_time: Union[int, str] = 24,
     grid_spacing: float = 100.0,
     grid_radius: float = 1000.0,
-    timeout_seconds: Optional[int] = 3600,
-    cancel_event: Optional[Any] = None,
-    process_holder: Optional[Any] = None,
+    terrain_type: str = "ELEVATED",
+    regulatory_default: bool = True,
+    timeout_seconds: int = 3600,
+    cancel_event: Optional[threading.Event] = None,
+    on_run_started: Optional[Callable[[AERMODRun], None]] = None,
+    on_progress: Optional[Callable[[Any], None]] = None,
 ) -> Dict[str, Any]:
-    """Execute AERMOD simulation with Pre-Run Validation, Clean Execution & Per-Group Contours."""
-    # Delegate multi-pollutant runs
+    """Execute AERMOD via pyaermod.runner.AERMODRunner in a fresh empty run subfolder.
+
+    Rules enforced:
+    - Never falls back silently to FLAT terrain when a DEM is given or ELEVATED
+      terrain is requested (AERMAP preprocessing is wired in Phase 2).
+    - Never deletes existing user files; each run uses a brand-new subfolder.
+    - Reads start year and station IDs from .sfc via read_surface_period.
+    - Judges success solely from AERMODRunResult.success (checks exit code 0,
+      completion banner, and fatal error count).
+    - Reads .PLT outputs via pyaermod.aermod_outputs.read_plotfile.
+    """
     if isinstance(pollutant, (list, tuple)):
         if len(pollutant) > 1:
             return run_multi_pollutant_pipeline(
@@ -1287,24 +1294,37 @@ def run_aermod_pipeline(
                 avg_time=avg_time,
                 grid_spacing=grid_spacing,
                 grid_radius=grid_radius,
+                terrain_type=terrain_type,
+                regulatory_default=regulatory_default,
                 timeout_seconds=timeout_seconds,
                 cancel_event=cancel_event,
-                process_holder=process_holder,
+                on_run_started=on_run_started,
+                on_progress=on_progress,
             )
         elif len(pollutant) == 1:
             pollutant = pollutant[0]
         else:
             pollutant = "PM10"
 
-    out_dir = Path(output_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    base_out = Path(output_dir).resolve()
+    base_out.mkdir(parents=True, exist_ok=True)
+    terrain_clean = str(terrain_type).strip().upper()
+    non_default_options: List[str] = []
+    if not regulatory_default:
+        non_default_options.append("DFAULT disabled (non-default options)")
+    if terrain_clean == "FLAT":
+        non_default_options.append("Terrain: FLAT (explicitly selected by user)")
 
     warnings: List[str] = []
     errors: List[str] = []
 
-    # =========================================================================
-    # 1. Pre-Run Validation (Before calling aermod.exe or deleting any files)
-    # =========================================================================
+    if str(pollutant).strip().upper() == "NOX":
+        warnings.append(
+            "NOx is configured to run with POLLUTID NO2 assuming 100% conversion "
+            "(Tier 1 screening; no EPA NO2 conversion method such as ARM2/OLM/PVMRM is selected)."
+        )
+
+    # 1. Pre-Run Validation (before creating subfolder or touching files)
     is_valid, pre_errors, pre_warnings = validate_aermod_pre_run(
         sources_data=sources_geojson_dict,
         sfc_path=sfc_path,
@@ -1315,90 +1335,57 @@ def run_aermod_pipeline(
     warnings.extend(pre_warnings)
     if not is_valid:
         errors.extend(pre_errors)
-        return {
-            "ok": False,
-            "pre_run_validation_failed": True,
-            "out_file": str(out_dir / "aermod.out"),
-            "csv_path": str(out_dir / "results.csv"),
-            "contours_path": str(out_dir / "contours.geojson"),
-            "group_results": {},
-            "inp_path": str(out_dir / "aermod.inp"),
-            "warnings": warnings,
-            "errors": errors,
-        }
+        return _base_result(
+            base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            pre_run_validation_failed=True,
+        )
 
-    # Clean only exact plugin-generated output files (NEVER delete user files like baseline CSVs/GeoJSONs)
-    exact_targets = [
-        out_dir / "aermod.inp",
-        out_dir / "aermod.out",
-        out_dir / "aermod.err",
-        out_dir / "aermod.plt",
-        out_dir / "aermod_ALL.plt",
-        out_dir / "results.csv",
-        out_dir / "contours.geojson",
-    ]
-    _, _, group_mapping_clean = _normalize_sources(sources_geojson_dict, pollutant=str(pollutant))
-    for grp in group_mapping_clean.keys():
-        clean_grp = re.sub(r"[^A-Z0-9_]", "", str(grp).strip().upper())[:8]
-        if clean_grp and clean_grp != "ALL":
-            exact_targets.extend([
-                out_dir / f"aermod_{clean_grp}.plt",
-                out_dir / f"results_{clean_grp}.csv",
-                out_dir / f"contours_{clean_grp}.geojson",
-            ])
-    for target_f in exact_targets:
-        if target_f.is_file():
-            try:
-                target_f.unlink()
-            except Exception:
-                pass
+    # 2. Strict terrain check (no silent fallback to FLAT)
+    if dem_path:
+        errors.append(
+            "DEM was supplied, but AERMAP terrain preprocessing is not wired into this runner yet (Phase 2). "
+            "Refusing to fall back silently to FLAT terrain."
+        )
+        return _base_result(
+            base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+        )
+    if terrain_clean != "FLAT":
+        errors.append(
+            f"Terrain mode '{terrain_clean}' requires AERMAP preprocessing and a valid DEM (Phase 2). "
+            f"Refusing to fall back silently to FLAT terrain; explicitly pass terrain_type='FLAT' "
+            f"only if flat terrain is intended."
+        )
+        return _base_result(
+            base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+        )
+    warnings.append("Terrain mode: FLAT (explicitly selected by user; receptor elevations are 0 m).")
 
+    # 3. Locate aermod executable strictly in user-selected bin_dir
+    aermod_bin = find_aermod_executable(bin_dir)
+    if aermod_bin is None:
+        errors.append(
+            f"US EPA 'aermod.exe' (or 'aermod') not found in selected folder '{Path(bin_dir).resolve()}'. "
+            f"Download the current release from EPA SCRAM and place it there."
+        )
+        return _base_result(
+            base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+        )
+
+    # 4. Create fresh empty run subfolder (never deletes user files)
+    run_dir = _make_run_subdir(base_out)
+
+    # Copy met files into run subfolder so aermod.inp uses short relative names
     sfc_file = Path(sfc_path).resolve()
     pfl_file = Path(pfl_path).resolve()
+    dest_sfc = run_dir / sfc_file.name
+    dest_pfl = run_dir / pfl_file.name
+    shutil.copy2(sfc_file, dest_sfc)
+    shutil.copy2(pfl_file, dest_pfl)
 
-    dest_sfc = out_dir / sfc_file.name
-    dest_pfl = out_dir / pfl_file.name
-    if sfc_file != dest_sfc:
-        shutil.copy2(sfc_file, dest_sfc)
-    if pfl_file != dest_pfl:
-        shutil.copy2(pfl_file, dest_pfl)
-
-    # DEM & Terrain handling:
-    # If a DEM is given but AERMAP preprocessor has not been executed,
-    # run cleanly in FLAT terrain mode to prevent AERMOD running with 0-height ELEVATED.
-    terrain_type = "FLAT"
-    regulatory_default = False
-    bin_directory = Path(bin_dir).resolve() if bin_dir else Path(".")
-
-    aermap_bin = None
-    for cand in [bin_directory / "aermap.exe", bin_directory / "aermap"]:
-        if cand.is_file():
-            aermap_bin = cand
-            break
-
-    if dem_path:
-        dem_file = Path(dem_path).resolve()
-        if not dem_file.is_file():
-            warnings.append(f"DEM file '{dem_path}' does not exist; executing in FLAT terrain mode.")
-        elif aermap_bin is None:
-            warnings.append(f"DEM specified but aermap.exe not found in '{bin_directory}'; executing in FLAT terrain mode.")
-        else:
-            warnings.append(
-                f"DEM '{dem_file.name}' provided with aermap.exe. AERMAP terrain preprocessing is not yet integrated into the automated runner; "
-                f"executing model in FLAT terrain screening mode (receptors at 0 m elevation)."
-            )
-            terrain_type = "FLAT"
-            regulatory_default = False
-    else:
-        warnings.append("No DEM provided; executing in FLAT terrain screening mode.")
-
-    # Detect start year using full resolved path of dest_sfc
-    detected_year = _detect_sfc_start_year(str(dest_sfc))
-
-    # Generate aermod.inp
-    inp_path = out_dir / "aermod.inp"
+    # 5. Read surface file period via pyaermod and build AERMODProject + aermod.inp
+    inp_path = run_dir / "aermod.inp"
     try:
-        inp_content = generate_aermod_inp(
+        project = build_aermod_project(
             sources_data=sources_geojson_dict,
             sfc_filename=dest_sfc.name,
             pfl_filename=dest_pfl.name,
@@ -1406,204 +1393,125 @@ def run_aermod_pipeline(
             avg_time=avg_time,
             grid_spacing=grid_spacing,
             grid_radius=grid_radius,
-            terrain_type=terrain_type,
+            terrain_type=terrain_clean,
             regulatory_default=regulatory_default,
-            start_year=detected_year,
+            sfc_path_for_period=dest_sfc,
         )
-        inp_path.write_text(inp_content, encoding="utf-8")
+        inp_path.write_text(project.to_aermod_input(), encoding="utf-8")
     except Exception as exc:
         errors.append(f"Failed to generate aermod.inp: {exc}")
-        return {
-            "ok": False,
-            "out_file": str(out_dir / "aermod.out"),
-            "csv_path": str(out_dir / "results.csv"),
-            "contours_path": str(out_dir / "contours.geojson"),
-            "group_results": {},
-            "inp_path": str(inp_path),
-            "warnings": warnings,
-            "errors": errors,
-        }
-
-    # Locate aermod.exe
-    aermod_bin = None
-    for cand in [bin_directory / "aermod.exe", bin_directory / "aermod"]:
-        if cand.is_file():
-            aermod_bin = cand
-            break
-    if not aermod_bin:
-        sys_which = shutil.which("aermod.exe") or shutil.which("aermod")
-        if sys_which:
-            aermod_bin = Path(sys_which)
-
-    out_file = out_dir / "aermod.out"
-    csv_file = out_dir / "results.csv"
-    geojson_file = out_dir / "contours.geojson"
-
-    if aermod_bin is None:
-        errors.append(
-            f"Official US EPA 'aermod.exe' executable not found in '{bin_directory}'. "
-            f"Please download the EPA binary and place it in the bin/ directory."
+        return _base_result(
+            run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
         )
-        return {
-            "ok": False,
-            "out_file": str(out_file),
-            "csv_path": str(csv_file),
-            "contours_path": str(geojson_file),
-            "group_results": {},
-            "inp_path": str(inp_path),
-            "warnings": warnings,
-            "errors": errors,
-        }
 
-    # Execute aermod.exe and verify exit code with cancel support.
-    # Redirect stdout/stderr to DEVNULL because an unread PIPE fills up
-    # (as small as ~4 KB on Windows / ~64 KB on Linux) and stalls long runs.
-    proc = None
-    start_time = time.time()
-    try:
-        proc = subprocess.Popen(
-            [str(aermod_bin)],
-            cwd=str(out_dir),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+    # 6. Check pre-cancel before launching binary
+    if cancel_event is not None and cancel_event.is_set():
+        errors.append("AERMOD execution was cancelled before starting.")
+        return _base_result(
+            run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            cancelled=True,
         )
-        if process_holder is not None:
-            if isinstance(process_holder, list):
-                if process_holder:
-                    process_holder[0] = proc
-                else:
-                    process_holder.append(proc)
-            elif hasattr(process_holder, "process"):
-                process_holder.process = proc
 
-        # Polling loop checking cancel_event and timeout
-        while proc.poll() is None:
-            if cancel_event is not None and cancel_event.is_set():
-                proc.kill()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-                errors.append("AERMOD execution was cancelled by user.")
-                return {
-                    "ok": False,
-                    "cancelled": True,
-                    "out_file": str(out_file),
-                    "csv_path": str(csv_file),
-                    "contours_path": str(geojson_file),
-                    "group_results": {},
-                    "inp_path": str(inp_path),
-                    "warnings": warnings,
-                    "errors": errors,
-                }
-            if timeout_seconds and (time.time() - start_time) > timeout_seconds:
-                proc.kill()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-                errors.append(f"AERMOD execution timed out after {timeout_seconds} seconds.")
-                return {
-                    "ok": False,
-                    "out_file": str(out_file),
-                    "csv_path": str(csv_file),
-                    "contours_path": str(geojson_file),
-                    "group_results": {},
-                    "inp_path": str(inp_path),
-                    "warnings": warnings,
-                    "errors": errors,
-                }
-            time.sleep(0.05)
+    # 7. Run via pyaermod.runner.AERMODRunner.start() (pipe-safe, handles exit-code-0 fatals)
+    runner = AERMODRunner(executable_path=aermod_bin)
+    run_handle = runner.start(
+        inp_path,
+        working_dir=run_dir,
+        timeout=int(timeout_seconds),
+        on_progress=on_progress,
+    )
+    if on_run_started is not None:
+        on_run_started(run_handle)
 
-        proc.wait()
-        if proc.returncode != 0:
-            errors.append(f"AERMOD binary exited with non-zero exit code: {proc.returncode}")
-    except Exception as exc:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        errors.append(f"Subprocess invocation of aermod failed: {exc}")
-        return {
-            "ok": False,
-            "out_file": str(out_file),
-            "csv_path": str(csv_file),
-            "contours_path": str(geojson_file),
-            "group_results": {},
-            "inp_path": str(inp_path),
-            "warnings": warnings,
-            "errors": errors,
-        }
-    finally:
-        if process_holder is not None:
-            if isinstance(process_holder, list) and process_holder:
-                process_holder[0] = None
-            elif hasattr(process_holder, "process"):
-                process_holder.process = None
+    if cancel_event is not None and cancel_event.is_set():
+        run_handle.cancel()
 
-    # Extract ONLY FATAL and WARNING lines from aermod.out / aermod.err
-    has_fatal, fatal_msgs, model_warnings = extract_readable_aermod_errors(out_dir)
-    warnings.extend(model_warnings)
-    if has_fatal or (proc is not None and proc.returncode != 0):
-        errors.extend(fatal_msgs)
-        return {
-            "ok": False,
-            "out_file": str(out_file),
-            "csv_path": str(csv_file),
-            "contours_path": str(geojson_file),
-            "group_results": {},
-            "inp_path": str(inp_path),
-            "warnings": warnings,
-            "errors": errors,
-        }
+    run_result: AERMODRunResult = run_handle.wait()
 
-    # Parse .PLT outputs (including per-group plotfiles)
+    warnings.extend(_format_aermod_messages(run_result.warning_messages))
+    aermod_summary = {
+        "success": run_result.success,
+        "return_code": run_result.return_code,
+        "finished_successfully": run_result.finished_successfully,
+        "cancelled": run_result.cancelled,
+        "fatal_count": run_result.fatal_count,
+        "warning_count": run_result.warning_count,
+        "informational_count": run_result.informational_count,
+        "runtime_seconds": run_result.runtime_seconds,
+        "error_message": run_result.error_message,
+    }
+
+    if run_result.cancelled:
+        errors.append("AERMOD execution was cancelled by user.")
+        return _base_result(
+            run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            cancelled=True,
+            aermod_result=aermod_summary,
+        )
+
+    if not run_result.success:
+        if run_result.fatal_messages:
+            errors.extend(_format_aermod_messages(run_result.fatal_messages))
+        elif run_result.error_message:
+            errors.append(run_result.error_message)
+        else:
+            errors.append(
+                f"AERMOD failed (exit code={run_result.return_code}, "
+                f"finished_successfully={run_result.finished_successfully}, "
+                f"fatal_count={run_result.fatal_count})."
+            )
+        return _base_result(
+            run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            aermod_result=aermod_summary,
+        )
+
+    # 8. Parse .PLT outputs via pyaermod.aermod_outputs.read_plotfile
     _, _, group_mapping = _normalize_sources(sources_geojson_dict, pollutant=str(pollutant))
     crs_name = _extract_crs_name(sources_geojson_dict)
     group_results: Dict[str, Dict[str, str]] = {}
 
-    # 1. Parse ALL group plotfile
-    plt_all = out_dir / "aermod_ALL.plt"
+    csv_file = run_dir / "results.csv"
+    geojson_file = run_dir / "contours.geojson"
+    plt_all = run_dir / "aermod_ALL.plt"
     if not plt_all.is_file():
-        plt_fallback = out_dir / "aermod.plt"
+        plt_fallback = run_dir / "aermod.plt"
         if plt_fallback.is_file():
             plt_all = plt_fallback
 
     if not plt_all.is_file():
-        errors.append("aermod.exe finished but did not generate expected 'aermod_ALL.plt' output file.")
-        return {
-            "ok": False,
-            "out_file": str(out_file),
-            "csv_path": str(csv_file),
-            "contours_path": str(geojson_file),
-            "group_results": {},
-            "inp_path": str(inp_path),
-            "warnings": warnings,
-            "errors": errors,
-        }
+        errors.append("AERMOD finished without generating expected 'aermod_ALL.plt' output file.")
+        return _base_result(
+            run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            aermod_result=aermod_summary,
+        )
 
-    parse_plotfile_to_csv_and_geojson(
-        plt_path=plt_all,
-        csv_out_path=csv_file,
-        geojson_out_path=geojson_file,
-        crs_name=crs_name,
-        group_name="ALL",
-    )
+    try:
+        parse_plotfile_to_csv_and_geojson(
+            plt_path=plt_all,
+            csv_out_path=csv_file,
+            geojson_out_path=geojson_file,
+            crs_name=crs_name,
+            group_name="ALL",
+        )
+    except Exception as exc:
+        errors.append(f"Failed to parse plotfile '{plt_all.name}': {exc}")
+        return _base_result(
+            run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+            aermod_result=aermod_summary,
+        )
     group_results["ALL"] = {
         "csv_path": str(csv_file),
         "contours_path": str(geojson_file),
     }
 
-    # 2. Parse Per-Group Plotfiles
     for grp in group_mapping.keys():
         if grp == "ALL":
             continue
         clean_grp = re.sub(r"[^A-Z0-9_]", "", str(grp).strip().upper())[:8]
-        plt_grp = out_dir / f"aermod_{clean_grp}.plt"
+        plt_grp = run_dir / f"aermod_{clean_grp}.plt"
         if plt_grp.is_file():
-            grp_csv = out_dir / f"results_{clean_grp}.csv"
-            grp_geojson = out_dir / f"contours_{clean_grp}.geojson"
+            grp_csv = run_dir / f"results_{clean_grp}.csv"
+            grp_geojson = run_dir / f"contours_{clean_grp}.geojson"
             try:
                 parse_plotfile_to_csv_and_geojson(
                     plt_path=plt_grp,
@@ -1619,16 +1527,13 @@ def run_aermod_pipeline(
             except Exception as exc:
                 warnings.append(f"Could not parse plotfile for group '{clean_grp}': {exc}")
 
-    return {
-        "ok": True,
-        "out_file": str(out_file),
-        "csv_path": str(csv_file),
-        "contours_path": str(geojson_file),
-        "group_results": group_results,
-        "inp_path": str(inp_path),
-        "warnings": warnings,
-        "errors": errors,
-    }
+    return _base_result(
+        run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+        ok=True,
+        out_file=run_result.output_file or str(run_dir / "aermod.out"),
+        group_results=group_results,
+        aermod_result=aermod_summary,
+    )
 
 
 def run_multi_pollutant_pipeline(
@@ -1642,25 +1547,14 @@ def run_multi_pollutant_pipeline(
     avg_time: Union[int, str] = 24,
     grid_spacing: float = 100.0,
     grid_radius: float = 1000.0,
-    timeout_seconds: Optional[int] = 3600,
-    cancel_event: Optional[Any] = None,
-    process_holder: Optional[Any] = None,
+    terrain_type: str = "ELEVATED",
+    regulatory_default: bool = True,
+    timeout_seconds: int = 3600,
+    cancel_event: Optional[threading.Event] = None,
+    on_run_started: Optional[Callable[[AERMODRun], None]] = None,
+    on_progress: Optional[Callable[[Any], None]] = None,
 ) -> Dict[str, Any]:
-    """Execute multi-pollutant (Multi-Chem) simulation runs in batch.
-
-    Executes a separate run in output_dir / <POLLUTANT> for each pollutant,
-    evaluating each chemical's specific emission rates (emis_pm10, emis_pm25, etc.).
-
-    Returns:
-        Consolidated batch dictionary:
-        {
-            "ok": bool,
-            "pollutants": List[str],
-            "runs": Dict[str, Dict[str, Any]],
-            "warnings": List[str],
-            "errors": List[str],
-        }
-    """
+    """Execute multi-pollutant runs in batch, each in its own fresh subfolder."""
     base_out = Path(output_dir).resolve()
     base_out.mkdir(parents=True, exist_ok=True)
 
@@ -1691,9 +1585,12 @@ def run_multi_pollutant_pipeline(
             avg_time=avg_time,
             grid_spacing=grid_spacing,
             grid_radius=grid_radius,
+            terrain_type=terrain_type,
+            regulatory_default=regulatory_default,
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
-            process_holder=process_holder,
+            on_run_started=on_run_started,
+            on_progress=on_progress,
         )
         runs[pol] = res
         for w in res.get("warnings", []):

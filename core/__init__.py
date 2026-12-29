@@ -29,12 +29,14 @@ from .source_excel import (
     import_sources_from_excel,
 )
 from .aermod_runner import (
+    build_aermod_project,
+    find_aermod_executable,
     run_aermod_pipeline,
     run_multi_pollutant_pipeline,
     generate_aermod_inp,
     validate_aermod_pre_run,
-    extract_readable_aermod_errors,
     parse_plotfile_to_csv_and_geojson,
+    stop_all_runs,
 )
 
 __all__ = [
@@ -54,10 +56,12 @@ __all__ = [
     "MetQAQCFinding",
     "export_sources_to_excel",
     "import_sources_from_excel",
+    "build_aermod_project",
+    "find_aermod_executable",
     "run_aermod_pipeline",
     "run_multi_pollutant_pipeline",
     "generate_aermod_inp",
     "validate_aermod_pre_run",
-    "extract_readable_aermod_errors",
     "parse_plotfile_to_csv_and_geojson",
+    "stop_all_runs",
 ]

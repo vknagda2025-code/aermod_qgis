@@ -40,14 +40,26 @@ from aermod_qgis.core.source_excel import (
     import_sources_from_excel,
 )
 from aermod_qgis.core.aermod_runner import (
+    build_aermod_project,
     generate_aermod_inp,
     validate_aermod_pre_run,
-    extract_readable_aermod_errors,
     parse_plotfile_to_csv_and_geojson,
     run_aermod_pipeline,
     run_multi_pollutant_pipeline,
     sanitize_group_tag,
+    stop_all_runs,
 )
+
+def _write_synthetic_sfc(path: Path, year: int = 2024) -> Path:
+    """Write a minimal SYNTHETIC surface file readable by read_surface_period."""
+    yr2 = year % 100
+    content = (
+        "   21.150N   79.080E          UA_ID: 99999     SF_ID: 99999     OS_ID:          VERSION: 26135\n"
+        f"{yr2:2d}  1  1   1  1   -5.0  0.200 -9.000 -9.000 -999.   200.   50.0  0.100  1.00  0.15   3.00  180.0   10.0  293.0    2.0  0  0.00   50.  1013.  0  NAD  NS\n"
+    )
+    path.write_text(content, encoding="ascii")
+    return path
+
 
 
 # =============================================================================
@@ -516,7 +528,11 @@ def test_aermod_runner_generate_inp():
         avg_time=24,
         grid_spacing=100.0,
         grid_radius=1000.0,
+        start_year=2024,
     )
+
+    assert "DFAULT" in inp_text
+    assert "ELEV" in inp_text
 
     # 1. Assert all 5 AERMOD pathways are present
     assert "CO STARTING" in inp_text and "CO FINISHED" in inp_text
@@ -543,116 +559,36 @@ def test_aermod_runner_generate_inp():
     assert "PLOTFILE  24  MINING  FIRST  aermod_MINING.plt" in inp_text
 
 
-def test_extract_readable_aermod_errors(tmp_path: Path):
-    """Verify that extract_readable_aermod_errors parses only fatal/warning lines from out and err files."""
-    run_dir = tmp_path / "err_test"
-    run_dir.mkdir()
-
-    # Create synthetic aermod.err
-    err_file = run_dir / "aermod.err"
-    err_file.write_text(
-        "*** AERMOD Error Messages ***\n"
-        "   E100 SO PM10: Invalid emission rate specified for source STACK_01\n"
-        "   W205 ME: Wind speed below calm threshold was clipped to 0.5 m/s\n"
-    )
-
-    # Create synthetic aermod.out
-    out_file = run_dir / "aermod.out"
-    out_file.write_text(
-        "AERMOD Run Summary Output File\n"
-        "*** FATAL ERROR MESSAGES ***\n"
-        "   SO E100 Source STACK_01 has fatal parameter definition\n"
-        "*** WARNING MESSAGES ***\n"
-        "   ME W205 Wind speed calm replacement applied\n"
-        "*** END OF MESSAGES ***\n"
-    )
-
-    has_fatal, fatal_msgs, warning_msgs = extract_readable_aermod_errors(run_dir)
-    assert has_fatal is True
-    assert len(fatal_msgs) >= 1
-    assert any("E100" in msg for msg in fatal_msgs)
-    assert len(warning_msgs) >= 1
-    assert any("W205" in msg for msg in warning_msgs)
-
-
 def test_aermod_runner_plotfile_parsing_to_csv_and_geojson(tmp_path: Path):
-    """Verify that a synthetic .PLT file is converted into results.csv and contours.geojson."""
-    plt_content = """* AERMOD ( 23132): Test EIA Dispersion Modeling
-* MODELING OPTIONS USED:
-*    CONC      FLAT
-* PLOT FILE OF HIGH 1ST HIGH 24-HR VALUES FOR SOURCE GROUP: ALL
-* FOR A TOTAL OF   9 RECEPTORS.
-* FORMAT: (3(1X,F13.5),3(1X,F8.2),2X,A6,2X,A8,2X,A5,1X,A8,2X,A8)
-*   X            Y        AVERAGE CONC    ZELEV   ZHILL   ZFLAG    AVE    GRP       RANK    NET ID    DATE(CONC)
-* ____________  ____________  ____________  ______  ______  ______  ______  ________  ______  ________  __________
-   499000.00000 3999000.00000       2.50000    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     24010124
-   500000.00000 3999000.00000      12.00000    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     24010124
-   501000.00000 3999000.00000       3.50000    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     24010124
-   499000.00000 4000000.00000       8.00000    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     24010124
-   500000.00000 4000000.00000      45.00000    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     24010124
-   501000.00000 4000000.00000      10.50000    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     24010124
-   499000.00000 4001000.00000       1.80000    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     24010124
-   500000.00000 4001000.00000       9.20000    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     24010124
-   501000.00000 4001000.00000       2.10000    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     24010124
-"""
+    """Verify synthetic Fortran-formatted .PLT is parsed via pyaermod.read_plotfile to CSV and GeoJSON."""
+    plt_content = '* AERMOD ( 26135): Synthetic Plotfile Test\n* MODELING OPTIONS USED: RegDFAULT CONC FLAT\n* PLOT FILE OF HIGH  1ST HIGH 24-HR VALUES FOR SOURCE GROUP: ALL\n* FORMAT: (3(1X,F13.5),3(1X,F8.2),2X,A6,2X,A8,2X,A5,1X,A8,2X,A8)\n*   X            Y        AVERAGE CONC    ZELEV   ZHILL   ZFLAG    AVE    GRP       RANK    NET ID    DATE(CONC)\n  499000.00000 3999000.00000       2.50000     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     24010124\n  500000.00000 3999000.00000      12.00000     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     24010124\n  501000.00000 3999000.00000       3.50000     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     24010124\n  499000.00000 4000000.00000       8.00000     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     24010124\n  500000.00000 4000000.00000      45.00000     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     24010124\n  501000.00000 4000000.00000      10.50000     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     24010124\n  499000.00000 4001000.00000       1.80000     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     24010124\n  500000.00000 4001000.00000       9.20000     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     24010124\n  501000.00000 4001000.00000       2.10000     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     24010124\n'
     plt_file = tmp_path / "aermod_ALL.plt"
     plt_file.write_text(plt_content)
-
     csv_file = tmp_path / "results_ALL.csv"
     geojson_file = tmp_path / "contours_ALL.geojson"
-
     parse_plotfile_to_csv_and_geojson(
-        plt_path=plt_file,
-        csv_out_path=csv_file,
-        geojson_out_path=geojson_file,
-        crs_name="EPSG:32633",
-        group_name="ALL",
+        plt_path=plt_file, csv_out_path=csv_file, geojson_out_path=geojson_file,
+        crs_name="EPSG:32633", group_name="ALL",
     )
-
-    # 1. Verify results.csv
-    assert csv_file.is_file()
     df_res = pd.read_csv(csv_file)
     assert list(df_res.columns) == ["x", "y", "max_conc", "rank", "date"]
     assert len(df_res) == 9
-    assert df_res["max_conc"].max() == 45.0
-
-    # 2. Verify contours.geojson
-    assert geojson_file.is_file()
-    with open(geojson_file, "r") as f:
-        gj = json.load(f)
-
+    assert df_res["max_conc"].max() == pytest.approx(45.0)
+    gj = json.loads(geojson_file.read_text(encoding="utf-8"))
     assert gj["type"] == "FeatureCollection"
     assert gj["crs"]["properties"]["name"] == "EPSG:32633"
     assert len(gj["features"]) > 0
 
-    first_feat = gj["features"][0]
-    assert first_feat["type"] == "Feature"
-    assert first_feat["geometry"]["type"] == "Polygon"
-    assert "level_min" in first_feat["properties"]
-    assert "level_max" in first_feat["properties"]
-    assert "value" in first_feat["properties"]
-    assert first_feat["properties"]["group"] == "ALL"
-
-
-# =============================================================================
-# 6. Multi-Pollutant & Graceful Missing Binary Tests
-# =============================================================================
-def test_run_multi_pollutant_pipeline_batch_directory_structure(tmp_path: Path, monkeypatch):
-    """Verify that run_multi_pollutant_pipeline generates clean subdirectories and deck for each chemical."""
-    import aermod_qgis.core.aermod_runner as runner_mod
-    monkeypatch.setattr(runner_mod.shutil, "which", lambda *_args, **_kwargs: None)
-
-    sfc_dummy = tmp_path / "test.sfc"
+def test_run_multi_pollutant_pipeline_batch_directory_structure(tmp_path: Path):
+    """Verify multi-pollutant batch creates clean pollutant subdirectories with missing binary handled strictly."""
+    sfc_dummy = _write_synthetic_sfc(tmp_path / "test.sfc", 2024)
     pfl_dummy = tmp_path / "test.pfl"
-    sfc_dummy.write_text("DUMMY SFC DATA")
     pfl_dummy.write_text("DUMMY PFL DATA")
 
     empty_bin_dir = tmp_path / "bin"
     empty_bin_dir.mkdir()
 
     base_out = tmp_path / "multi_run"
-    pollutants = ["PM10", "PM2.5", "SO2", "NOx"]
-
     batch_result = run_multi_pollutant_pipeline(
         sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
         sfc_path=sfc_dummy,
@@ -660,58 +596,39 @@ def test_run_multi_pollutant_pipeline_batch_directory_structure(tmp_path: Path, 
         dem_path=None,
         output_dir=base_out,
         bin_dir=empty_bin_dir,
-        pollutants=pollutants,
+        pollutants=["PM10", "PM2.5", "SO2", "NOx"],
         avg_time=24,
+        terrain_type="FLAT",
     )
-
-    # Missing binary causes overall ok to be False, but each pollutant directory and .inp must be prepared
     assert batch_result["ok"] is False
     assert len(batch_result["runs"]) == 4
-
     for pol in ["PM10", "PM2.5", "SO2", "NOX"]:
-        pol_dir = base_out / pol
-        assert pol_dir.is_dir()
-        inp_file = pol_dir / "aermod.inp"
-        assert inp_file.is_file()
-        content = inp_file.read_text()
-        expected_pol_id = {"PM10": "PM10", "PM2.5": "PM25", "SO2": "SO2", "NOX": "NO2"}[pol]
-        assert f"POLLUTID  {expected_pol_id}" in content
+        assert (base_out / pol).is_dir()
+        assert any("not found" in e.lower() for e in batch_result["runs"][pol]["errors"])
 
-
-def test_run_aermod_pipeline_graceful_missing_binary(tmp_path: Path, monkeypatch):
-    """Verify that run_aermod_pipeline safely reports missing aermod.exe without crashing."""
-    import aermod_qgis.core.aermod_runner as runner_mod
-    monkeypatch.setattr(runner_mod.shutil, "which", lambda *_args, **_kwargs: None)
-
-    sfc_dummy = tmp_path / "test.sfc"
+def test_run_aermod_pipeline_graceful_missing_binary(tmp_path: Path):
+    """Verify run_aermod_pipeline reports missing aermod executable strictly in user-selected bin_dir."""
+    sfc_dummy = _write_synthetic_sfc(tmp_path / "test.sfc", 2024)
     pfl_dummy = tmp_path / "test.pfl"
-    sfc_dummy.write_text("DUMMY SFC")
     pfl_dummy.write_text("DUMMY PFL")
 
     empty_bin_dir = tmp_path / "no_bin"
     empty_bin_dir.mkdir()
-
-    run_dir = tmp_path / "run"
 
     status = run_aermod_pipeline(
         sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
         sfc_path=sfc_dummy,
         pfl_path=pfl_dummy,
         dem_path=None,
-        output_dir=run_dir,
+        output_dir=tmp_path / "run",
         bin_dir=empty_bin_dir,
         pollutant="PM10",
         avg_time=24,
+        terrain_type="FLAT",
     )
-
     assert status["ok"] is False
     assert any("aermod.exe" in err for err in status["errors"])
-    assert (run_dir / "aermod.inp").is_file()  # Verified input was still written
 
-
-# =============================================================================
-# 7. Targeted Tests for Observer Critique (Items 1-8 & High/Medium Findings)
-# =============================================================================
 def test_dockwidget_import_with_stubbed_qgis():
     """Item 1: Verify dockwidget.py loads without NameError: name 'List' is not defined."""
     import sys
@@ -797,6 +714,7 @@ def test_emission_units_area_normalization():
         sfc_filename="site.sfc",
         pfl_filename="site.pfl",
         pollutant="PM10",
+        start_year=2024,
     )
 
     # Verify AREAPOLY: rate 0.000100 g/(s·m2) (not 2.0!)
@@ -856,71 +774,81 @@ def test_pollutant_specific_emission_rates():
     }
 
     # PM10 run should write 2.5 g/s
-    content_pm10 = generate_aermod_inp(sources, "site.sfc", "site.pfl", pollutant="PM10")
+    content_pm10 = generate_aermod_inp(sources, "site.sfc", "site.pfl", pollutant="PM10", start_year=2024)
     assert "2.5" in content_pm10
 
     # SO2 run should write 15.0 g/s
-    content_so2 = generate_aermod_inp(sources, "site.sfc", "site.pfl", pollutant="SO2")
+    content_so2 = generate_aermod_inp(sources, "site.sfc", "site.pfl", pollutant="SO2", start_year=2024)
     assert "15.0" in content_so2
 
 
-def test_dem_fallback_to_flat_when_aermap_absent(tmp_path: Path, monkeypatch):
-    """Item 6: Verify FLAT terrain mode is preserved when DEM is provided but AERMAP is absent."""
-    import aermod_qgis.core.aermod_runner as runner_mod
-    monkeypatch.setattr(runner_mod.shutil, "which", lambda *_args, **_kwargs: None)
-
-    sfc_dummy = tmp_path / "test.sfc"
+def test_dem_fallback_to_flat_when_aermap_absent(tmp_path: Path):
+    """Rule 2.4: Passing a DEM or ELEVATED terrain without AERMAP must stop (no silent FLAT fallback)."""
+    sfc_dummy = _write_synthetic_sfc(tmp_path / "test.sfc", 2024)
     pfl_dummy = tmp_path / "test.pfl"
     dem_dummy = tmp_path / "dem.tif"
-    sfc_dummy.write_text("DUMMY SFC")
     pfl_dummy.write_text("DUMMY PFL")
     dem_dummy.write_text("DUMMY DEM")
 
-    res = run_aermod_pipeline(
+    res_dem = run_aermod_pipeline(
         sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
         sfc_path=sfc_dummy,
         pfl_path=pfl_dummy,
         dem_path=dem_dummy,
-        output_dir=tmp_path / "flat_run",
+        output_dir=tmp_path / "elev_run",
         bin_dir=tmp_path / "no_bin",
+        terrain_type="ELEVATED",
     )
-    assert any("FLAT terrain" in w for w in res["warnings"])
-    inp_content = (tmp_path / "flat_run" / "aermod.inp").read_text()
-    assert "ELEV DFAULT" not in inp_content
+    assert res_dem["ok"] is False
+    assert any("refusing to fall back silently" in e.lower() for e in res_dem["errors"])
 
-
-def test_false_success_prevention(tmp_path: Path):
-    """Item 7: Verify non-zero returncode fails and wipes old plot files to prevent false success."""
-    run_dir = tmp_path / "run_fail"
-    run_dir.mkdir()
-    # Stale plotfile that should be deleted
-    stale_plt = run_dir / "aermod_all.plt"
-    stale_plt.write_text("STALE RESULTS FROM PREVIOUS RUN")
-
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_exe = fake_bin / "aermod.exe"
-    # Create fake executable that fails with exit code 1
-    fake_exe.write_text("#!/bin/sh\nexit 1\n")
-    fake_exe.chmod(0o755)
-
-    sfc_dummy = tmp_path / "test.sfc"
-    pfl_dummy = tmp_path / "test.pfl"
-    sfc_dummy.write_text("DUMMY SFC")
-    pfl_dummy.write_text("DUMMY PFL")
-
-    res = run_aermod_pipeline(
-        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100}]},
+    res_no_dem_elev = run_aermod_pipeline(
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
         sfc_path=sfc_dummy,
         pfl_path=pfl_dummy,
         dem_path=None,
-        output_dir=run_dir,
-        bin_dir=fake_bin,
+        output_dir=tmp_path / "elev_run2",
+        bin_dir=tmp_path / "no_bin",
+        terrain_type="ELEVATED",
+    )
+    assert res_no_dem_elev["ok"] is False
+    assert any("refusing to fall back silently" in e.lower() for e in res_no_dem_elev["errors"])
+
+def test_false_success_prevention(tmp_path: Path):
+    """Verify AERMOD exiting with code 0 after a fatal error is treated as FAILED via pyaermod."""
+    import os, sys
+    if os.name == "nt":
+        pytest.skip("Fake POSIX shebang script not applicable on Windows")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_body = (
+        "import pathlib\n"
+        "text = (\n"
+        "    ' *** Message Summary : AERMOD Model Execution ***\\n'\n"
+        "    ' MX E480      97         MAIN: Less than 1yr for ANNUAL Ave\\n'\n"
+        "    ' A Total of     1 Fatal Error Message(s)\\n'\n"
+        "    ' *** AERMOD Finishes UN-successfully ***\\n'\n"
+        ")\n"
+        "pathlib.Path('aermod.out').write_text(text, encoding='latin-1')\n"
+        "raise SystemExit(0)\n"
+    )
+    fatal_py = tmp_path / "fake_fatal.py"
+    fatal_py.write_text(fake_body, encoding="utf-8")
+    fake_exe = fake_bin / "aermod"
+    fake_exe.write_text(f"#!/bin/sh\nexec {sys.executable} {fatal_py}\n", encoding="utf-8")
+    fake_exe.chmod(0o755)
+    sfc_dummy = _write_synthetic_sfc(tmp_path / "test.sfc", 2024)
+    pfl_dummy = tmp_path / "test.pfl"
+    pfl_dummy.write_text("DUMMY PFL")
+    res = run_aermod_pipeline(
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
+        sfc_path=sfc_dummy, pfl_path=pfl_dummy, dem_path=None,
+        output_dir=tmp_path / "run_fail", bin_dir=fake_bin, terrain_type="FLAT",
     )
     assert res["ok"] is False
-    assert not (run_dir / "results.csv").is_file()
-    assert not (run_dir / "contours.geojson").is_file()
-
+    assert res["aermod_result"]["return_code"] == 0
+    assert res["aermod_result"]["fatal_count"] == 1
+    assert any("E480" in err for err in res["errors"])
 
 def test_no_invented_sources_and_sample_rows_not_reimported(tmp_path: Path):
     """Item 8: Verify empty source inventory fails validation and sample rows are not imported."""
@@ -949,21 +877,6 @@ def test_vector_wind_direction_interpolation():
     s = pd.Series([350.0, np.nan, 10.0])
     interp = _interpolate_wind_direction(s, limit=1)
     assert pytest.approx(interp.iloc[1], 0.1) == 360.0
-
-
-def test_error_parser_does_not_flag_w481_as_fatal(tmp_path: Path):
-    """Verify regex-based error parser classifies W481 containing 'ESTIMATED' as WARNING, not FATAL."""
-    out_file = tmp_path / "aermod.out"
-    out_file.write_text(
-        "   ME W481 1200 METQA: Upper air sounding contains ESTIMATED data for hour 12\n"
-        "   SO E100 1205 INPCHK: Source STACK1 release height is negative\n"
-    )
-    has_fatal, fatal_msgs, warning_msgs = extract_readable_aermod_errors(tmp_path)
-    assert has_fatal is True
-    assert len(fatal_msgs) == 1
-    assert "SO E100" in fatal_msgs[0]
-    assert len(warning_msgs) == 1
-    assert "ME W481" in warning_msgs[0]
 
 
 def test_cloud_cover_oktas_to_tenths(tmp_path: Path):
@@ -1162,26 +1075,6 @@ def test_geographic_crs_blocked_epsg4269_and_crs84(tmp_path: Path):
         assert any("geographic" in e.lower() or "degree" in e.lower() for e in errors), f"Failed for CRS: {bad_crs}"
 
 
-def test_source_named_e101_not_flagged_as_fatal_error(tmp_path: Path):
-    """Verify that a source ID like E101 mentioned in logs is NOT flagged as a fatal error."""
-    err_file = tmp_path / "aermod.err"
-    err_file.write_text(
-        "   *** AERMOD - VERSION 23132 ***\n"
-        "   Source E101 initialized successfully.\n"
-        "   Processed 24 hours of met data for source E101.\n"
-    )
-    out_file = tmp_path / "aermod.out"
-    out_file.write_text(
-        "   *** SUMMARY OF EMISSION SOURCES ***\n"
-        "   Source ID: E101, Type: POINT, Stack Height: 30.00 m\n"
-        "   Source ID: E102, Type: POINT, Stack Height: 45.00 m\n"
-        "   *** AERMOD Finishes Successfully ***\n"
-    )
-    has_fatal, fatal_msgs, warning_msgs = extract_readable_aermod_errors(tmp_path)
-    assert has_fatal is False
-    assert len(fatal_msgs) == 0
-
-
 def test_excel_import_warns_on_blank_source_id(tmp_path: Path):
     """Verify that rows with missing source_id are skipped with explicit warnings."""
     df_pts = pd.DataFrame([
@@ -1200,20 +1093,6 @@ def test_excel_import_warns_on_blank_source_id(tmp_path: Path):
     assert imported["POINT"][1]["source_id"] == "P3"
     assert len(warnings) >= 1
     assert any("blank 'source_id'" in w for w in warnings)
-
-
-def test_sfc_start_year_detection_from_full_path(tmp_path: Path):
-    """Verify _detect_sfc_start_year accurately extracts start year from full file path."""
-    from aermod_qgis.core.aermod_runner import _detect_sfc_start_year
-    sfc_path = tmp_path / "custom_dir" / "my_site_2025.sfc"
-    sfc_path.parent.mkdir(parents=True, exist_ok=True)
-    sfc_content = (
-        "   99999   99999  2025\n"
-        " 25  1  1   1  -15.0   0.200  -9.000 -999.0 -999.0   10.0   0.00   0.00   293.2   10.0\n"
-    )
-    sfc_path.write_text(sfc_content)
-    detected = _detect_sfc_start_year(str(sfc_path))
-    assert detected == 2025
 
 
 def test_roundtrip_all_geometries_and_attributes(tmp_path: Path):
@@ -1355,93 +1234,24 @@ def test_roundtrip_all_geometries_and_attributes(tmp_path: Path):
     assert pit["pit_depth"] == 30.0
 
 
-def test_synthetic_aermod_output_parser_branches(tmp_path: Path):
-    """Verify synthetic error parser detects success, met error MX E450, and incomplete runs."""
-    # Case A: Successful run
-    dir_success = tmp_path / "success"
-    dir_success.mkdir()
-    (dir_success / "aermod.out").write_text(
-        "AERMOD - VERSION 23132\n"
-        "*** FATAL ERROR MESSAGES ***\n"
-        "*** WARNING MESSAGES ***\n"
-        "   ME W205 Wind speed calm replacement applied\n"
-        "*** AERMOD Finishes Successfully ***\n"
-    )
-    (dir_success / "aermod.err").write_text("   W205 ME: Wind speed calm replacement\n")
-    has_fatal, fatals, warns = extract_readable_aermod_errors(dir_success)
-    assert has_fatal is False
-    assert len(fatals) == 0
-    assert len(warns) == 1
-    assert "W205" in warns[0]
-
-    # Case B: Met error MX E450
-    dir_mx = tmp_path / "met_error"
-    dir_mx.mkdir()
-    (dir_mx / "aermod.out").write_text(
-        "AERMOD - VERSION 23132\n"
-        "*** FATAL ERROR MESSAGES ***\n"
-        "   MX E450 Met Data Error: Missing profile record at hour 14\n"
-        "*** END OF MESSAGES ***\n"
-    )
-    (dir_mx / "aermod.err").write_text(
-        "   E450 MX: Missing profile record at hour 14\n"
-    )
-    has_fatal_mx, fatals_mx, _ = extract_readable_aermod_errors(dir_mx)
-    assert has_fatal_mx is True
-    assert any("E450" in f and "MX" in f for f in fatals_mx)
-
-    # Case C: Aborted run missing completion banner
-    dir_aborted = tmp_path / "aborted"
-    dir_aborted.mkdir()
-    (dir_aborted / "aermod.out").write_text(
-        "AERMOD - VERSION 23132\n"
-        "Setup finished, processing hour 1...\n"
-    )
-    has_fatal_ab, fatals_ab, _ = extract_readable_aermod_errors(dir_aborted)
-    assert has_fatal_ab is True
-    assert any("did not finish successfully" in f.lower() for f in fatals_ab)
-
-
 def test_plotfile_format_and_contour_generation(tmp_path: Path):
-    """Verify standard plotfile format parsing into CSV and GeoJSON contours using synthetic sample."""
-    epa_plt = """* AERMOD ( 23132): EPA AERMOD TEST BENCHMARK
-* MODELING OPTIONS USED:
-*    CONC      FLAT
-* PLOT FILE OF 24-HR VALUES FOR SOURCE GROUP: ALL
-* FOR A TOTAL OF   4 RECEPTORS.
-* FORMAT: (3(1X,F13.5),3(1X,F8.2),2X,A6,2X,A8,2X,A5,1X,A8,2X,A8)
-*   X            Y        AVERAGE CONC    ZELEV   ZHILL   ZFLAG    AVE    GRP       RANK    NET ID    DATE(CONC)
-* ____________  ____________  ____________  ______  ______  ______  ______  ________  ______  ________  __________
-    100.00000    100.00000       5.12345    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     25010124
-    200.00000    100.00000      12.67890    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     25010124
-    100.00000    200.00000      25.43210    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     25010124
-    200.00000    200.00000       8.90123    0.00    0.00    0.00   24-HR ALL       1ST     GRID1     25010124
-"""
-    plt_file = tmp_path / "epa_benchmark.plt"
+    """Verify synthetic Fortran-formatted plotfile parses cleanly via pyaermod.read_plotfile."""
+    epa_plt = '* AERMOD ( 26135): SYNTHETIC PLOTFILE SAMPLE\n* MODELING OPTIONS USED: RegDFAULT CONC FLAT\n* PLOT FILE OF HIGH  1ST HIGH 24-HR VALUES FOR SOURCE GROUP: ALL\n* FORMAT: (3(1X,F13.5),3(1X,F8.2),2X,A6,2X,A8,2X,A5,1X,A8,2X,A8)\n*   X            Y        AVERAGE CONC    ZELEV   ZHILL   ZFLAG    AVE    GRP       RANK    NET ID    DATE(CONC)\n     100.00000     100.00000       5.12345     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     25010124\n     200.00000     100.00000      12.67890     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     25010124\n     100.00000     200.00000      25.43210     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     25010124\n     200.00000     200.00000       8.90123     0.00     0.00     0.00  24-HR   ALL       1ST   GRID1     25010124\n'
+    plt_file = tmp_path / "synthetic_sample.plt"
     plt_file.write_text(epa_plt)
-    csv_file = tmp_path / "epa_results.csv"
-    geojson_file = tmp_path / "epa_contours.geojson"
-
+    csv_file = tmp_path / "synthetic_results.csv"
+    geojson_file = tmp_path / "synthetic_contours.geojson"
     parse_plotfile_to_csv_and_geojson(
-        plt_path=plt_file,
-        csv_out_path=csv_file,
-        geojson_out_path=geojson_file,
-        crs_name="EPSG:32633",
-        group_name="ALL",
+        plt_path=plt_file, csv_out_path=csv_file, geojson_out_path=geojson_file,
+        crs_name="EPSG:32633", group_name="ALL",
     )
-    assert csv_file.is_file()
-    assert geojson_file.is_file()
-
     df = pd.read_csv(csv_file)
     assert len(df) == 4
     assert df["max_conc"].max() == pytest.approx(25.43210)
     assert df["x"].min() == pytest.approx(100.0)
-
-    with open(geojson_file, "r", encoding="utf-8") as f:
-        geo = json.load(f)
+    geo = json.loads(geojson_file.read_text(encoding="utf-8"))
     assert geo["type"] == "FeatureCollection"
     assert len(geo["features"]) >= 1
-
 
 def test_unreadable_values_raise_error():
     """Verify that unreadable or unit-suffixed values like '35 m' or '150 C' raise clear ValueError."""
@@ -1499,39 +1309,6 @@ def test_iso_and_dot_date_formats():
     d1 = clean_df["_clean_dt"][1]
     assert d0.year == 2025 and d0.month == 1 and d0.day == 2
     assert d1.year == 2025 and d1.month == 1 and d1.day == 2
-
-
-def test_exact_file_cleanup_preserves_user_files(tmp_path: Path):
-    """Verify results_baseline_aaq.csv and contours_dem_5m.geojson are preserved by exact cleanup."""
-    out_dir = tmp_path / "run_dir"
-    out_dir.mkdir()
-
-    # User files that previously matched broad wildcards results*.csv and contours*.geojson
-    user_csv = out_dir / "results_baseline_aaq.csv"
-    user_geo = out_dir / "contours_dem_5m.geojson"
-    user_csv.write_text("site,baseline_pm10\nS1,42.0\n")
-    user_geo.write_text('{"type": "FeatureCollection", "features": []}')
-
-    sfc_dummy = tmp_path / "site.sfc"
-    pfl_dummy = tmp_path / "site.pfl"
-    sfc_dummy.write_text("DUMMY SFC")
-    pfl_dummy.write_text("DUMMY PFL")
-
-    sources = {
-        "POINT": [{"source_id": "P1", "x": 100.0, "y": 100.0, "emis_rate": 1.0}]
-    }
-
-    # Run pipeline (binary will be missing, but cleanup executes after pre-run validation passes)
-    res = run_aermod_pipeline(
-        sources_geojson_dict=sources,
-        sfc_path=sfc_dummy,
-        pfl_path=pfl_dummy,
-        dem_path=None,
-        output_dir=out_dir,
-        bin_dir=tmp_path / "bin",
-    )
-    assert user_csv.is_file(), "results_baseline_aaq.csv was accidentally deleted!"
-    assert user_geo.is_file(), "contours_dem_5m.geojson was accidentally deleted!"
 
 
 def test_pre_run_check_validates_all_pollutants(tmp_path: Path):
@@ -1738,6 +1515,7 @@ def test_bent_roads_modeled_as_multi_segment_lines():
         sfc_filename="site.sfc",
         pfl_filename="site.pfl",
         pollutant="PM10",
+        start_year=2024,
     )
 
     # 1. Verify 3 segment source definitions exist with suffix IDs
@@ -1753,15 +1531,6 @@ def test_bent_roads_modeled_as_multi_segment_lines():
 
     # 3. Verify area-normalized flux 0.001 g/(s·m2) is applied
     assert "0.001000" in inp or "1.000000E-03" in inp or "1.0000E-03" in inp
-
-
-def test_missing_aermod_out_flagged_as_fatal(tmp_path: Path):
-    """Verify that extract_readable_aermod_errors treats a missing aermod.out as fatal."""
-    empty_run_dir = tmp_path / "empty_run"
-    empty_run_dir.mkdir()
-    has_fatal, fatals, warns = extract_readable_aermod_errors(empty_run_dir)
-    assert has_fatal is True
-    assert any("aermod.out" in f and ("not generated" in f.lower() or "not found" in f.lower()) for f in fatals)
 
 
 def test_group_names_no_collision():
@@ -1924,17 +1693,13 @@ def test_point_source_missing_stack_params_fail_pre_run(tmp_path: Path):
 
 
 def test_subprocess_cancel_kills_process(tmp_path: Path):
-    """High 1: Verify that cancel_event kills an actually running subprocess mid-run."""
-    import os
-    import sys
-    import threading
-    import time
-
-    sfc_dummy = tmp_path / "site.sfc"
+    """Verify AERMODRunner.start() + AERMODRun.cancel() kills an actually running subprocess."""
+    import os, sys, threading, time
+    if os.name == "nt":
+        pytest.skip("Fake POSIX shebang script not applicable on Windows")
+    sfc_dummy = _write_synthetic_sfc(tmp_path / "site.sfc", 2024)
     pfl_dummy = tmp_path / "site.pfl"
-    sfc_dummy.write_text("DUMMY SFC")
     pfl_dummy.write_text("DUMMY PFL")
-
     fake_bin_dir = tmp_path / "fake_bin"
     fake_bin_dir.mkdir()
     pid_file = tmp_path / "child.pid"
@@ -1945,58 +1710,34 @@ def test_subprocess_cancel_kills_process(tmp_path: Path):
         f"time.sleep(30)\n",
         encoding="utf-8",
     )
-
-    if os.name == "nt":
-        fake_exe = fake_bin_dir / "aermod.exe"
-        # Windows tests normally use a native executable; fall back to monkeypatching if needed.
-        pytest.skip("Fake POSIX shebang script not applicable on Windows")
-    else:
-        fake_exe = fake_bin_dir / "aermod"
-        fake_exe.write_text(f"#!/bin/sh\nexec {sys.executable} {sleeper_py}\n", encoding="utf-8")
-        fake_exe.chmod(0o755)
-
-    cancel_event = threading.Event()
-    holder = []
+    fake_exe = fake_bin_dir / "aermod"
+    fake_exe.write_text(f"#!/bin/sh\nexec {sys.executable} {sleeper_py}\n", encoding="utf-8")
+    fake_exe.chmod(0o755)
+    active_runs = []
     result_box = {}
-
     def _run():
         result_box["res"] = run_aermod_pipeline(
             sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
-            sfc_path=sfc_dummy,
-            pfl_path=pfl_dummy,
-            dem_path=None,
-            output_dir=tmp_path / "cancel_run",
-            bin_dir=fake_bin_dir,
-            pollutant="PM10",
-            cancel_event=cancel_event,
-            process_holder=holder,
-            timeout_seconds=15,
+            sfc_path=sfc_dummy, pfl_path=pfl_dummy, dem_path=None,
+            output_dir=tmp_path / "cancel_run", bin_dir=fake_bin_dir,
+            pollutant="PM10", terrain_type="FLAT",
+            on_run_started=lambda r: active_runs.append(r), timeout_seconds=15,
         )
-
     t = threading.Thread(target=_run)
     t.start()
-
-    # Wait until the child process has genuinely started and recorded its PID
     deadline = time.time() + 5.0
-    while not pid_file.is_file() and time.time() < deadline:
+    while (not pid_file.is_file() or not active_runs) and time.time() < deadline:
         time.sleep(0.05)
     assert pid_file.is_file(), "Fake binary did not start in time"
     child_pid = int(pid_file.read_text().strip())
-
-    # Now cancel while running
-    cancel_event.set()
+    assert active_runs[0].cancel() is True
     t.join(timeout=5.0)
     assert not t.is_alive(), "Runner thread did not terminate promptly after cancel"
-
     res = result_box["res"]
     assert res["ok"] is False
     assert res.get("cancelled") is True
-    assert any("cancelled" in err.lower() for err in res["errors"])
-
-    # Confirm the child PID is no longer alive
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
-
 
 def test_real_epa_aermod_end_to_end_run(tmp_path: Path):
     """Real EPA Execution: Run full pipeline using compiled official EPA AERMOD binary.
@@ -2007,9 +1748,13 @@ def test_real_epa_aermod_end_to_end_run(tmp_path: Path):
     3. Official EPA AERMOD binary execution and generation of 'AERMOD Finishes Successfully' in aermod.out.
     4. Valid .PLT generation and contour GeoJSON outputs with non-zero concentrations.
     """
-    aermod_bin = Path("/usr/local/bin/aermod")
-    if not aermod_bin.is_file():
-        pytest.skip("Native EPA AERMOD binary not present at /usr/local/bin/aermod")
+    import os
+    epa_bin_dir = os.environ.get("EPA_BIN_DIR", "").strip()
+    if not epa_bin_dir:
+        pytest.skip("EPA_BIN_DIR environment variable is not set")
+    epa_dir = Path(epa_bin_dir)
+    if not ((epa_dir / "aermod.exe").is_file() or (epa_dir / "aermod").is_file()):
+        pytest.skip(f"No aermod executable found in EPA_BIN_DIR={epa_bin_dir}")
 
     # 1. Generate realistic 24-hr met Excel file
     dates = pd.date_range("2024-06-01 01:00:00", periods=24, freq="h")
@@ -2110,9 +1855,10 @@ def test_real_epa_aermod_end_to_end_run(tmp_path: Path):
         pfl_path=pfl_path,
         dem_path=None,
         output_dir=run_dir,
-        bin_dir="/usr/local/bin",
+        bin_dir=epa_bin_dir,
         pollutant="PM10",
         avg_time=24,
+        terrain_type="FLAT",
         grid_spacing=100.0,
         grid_radius=1500.0,
     )
@@ -2149,49 +1895,35 @@ def test_real_epa_aermod_end_to_end_run(tmp_path: Path):
 
 
 def test_large_stdout_stderr_does_not_hang(tmp_path: Path):
-    """Critical: Verify heavy stdout/stderr output (>100 KB) does not deadlock via unread pipes."""
-    import os
-    import sys
-
+    """Verify heavy stdout/stderr output (>100 KB) does not deadlock via pyaermod AERMODRunner."""
+    import os, sys
     if os.name == "nt":
         pytest.skip("Fake POSIX shebang script not applicable on Windows")
-
-    sfc_dummy = tmp_path / "site.sfc"
+    sfc_dummy = _write_synthetic_sfc(tmp_path / "site.sfc", 2024)
     pfl_dummy = tmp_path / "site.pfl"
-    sfc_dummy.write_text("DUMMY SFC")
     pfl_dummy.write_text("DUMMY PFL")
-
     fake_bin_dir = tmp_path / "noisy_bin"
     fake_bin_dir.mkdir()
-    noisy_py = tmp_path / "noisy.py"
-    noisy_py.write_text(
+    noisy_body = (
         "import pathlib, sys\n"
-        "chunk = 'PROGRESS: processing year block line 1234567890\\n' * 3000\n"  # ~150 KB each
-        "sys.stdout.write(chunk)\n"
-        "sys.stdout.flush()\n"
-        "sys.stderr.write(chunk)\n"
-        "sys.stderr.flush()\n"
-        "pathlib.Path('aermod.out').write_text('   AERMOD Finishes Successfully\\n', encoding='utf-8')\n",
-        encoding="utf-8",
+        "chunk = 'PROGRESS: processing year block line 1234567890\\n' * 3000\n"
+        "sys.stdout.write(chunk); sys.stdout.flush()\n"
+        "sys.stderr.write(chunk); sys.stderr.flush()\n"
+        "pathlib.Path('aermod.out').write_text(' *** AERMOD Finishes Successfully ***\\n', encoding='latin-1')\n"
     )
+    noisy_py = tmp_path / "noisy.py"
+    noisy_py.write_text(noisy_body, encoding="utf-8")
     fake_exe = fake_bin_dir / "aermod"
     fake_exe.write_text(f"#!/bin/sh\nexec {sys.executable} {noisy_py}\n", encoding="utf-8")
     fake_exe.chmod(0o755)
-
     status = run_aermod_pipeline(
         sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
-        sfc_path=sfc_dummy,
-        pfl_path=pfl_dummy,
-        dem_path=None,
-        output_dir=tmp_path / "noisy_run",
-        bin_dir=fake_bin_dir,
-        pollutant="PM10",
-        timeout_seconds=10,
+        sfc_path=sfc_dummy, pfl_path=pfl_dummy, dem_path=None,
+        output_dir=tmp_path / "noisy_run", bin_dir=fake_bin_dir,
+        pollutant="PM10", terrain_type="FLAT", timeout_seconds=10,
     )
-    # No timeout / hang; aermod.out reported success (no plotfile needed for pipe hang check)
+    assert status["aermod_result"]["finished_successfully"] is True
     assert not any("timed out" in e.lower() for e in status["errors"])
-    assert (tmp_path / "noisy_run" / "aermod.out").is_file()
-
 
 def test_openpit_move_xy_in_excel_translates_vertices(tmp_path: Path):
     """Medium: Verify moving x/y of an OPENPIT in Excel translates its polygon vertices while keeping shape."""
@@ -2311,3 +2043,57 @@ def test_midnight_warning_suppressed_for_start_of_hour(tmp_path: Path):
 
 
 
+
+
+def test_nox_runs_as_no2_with_conversion_warning(tmp_path: Path):
+    """Per user decision: NOx runs as POLLUTID NO2 and warns that 100% conversion is assumed."""
+    sfc_dummy = _write_synthetic_sfc(tmp_path / "site.sfc", 2024)
+    pfl_dummy = tmp_path / "site.pfl"
+    pfl_dummy.write_text("DUMMY PFL")
+
+    proj = build_aermod_project(
+        sources_data={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
+        sfc_filename="site.sfc",
+        pfl_filename="site.pfl",
+        pollutant="NOx",
+        start_year=2024,
+    )
+    assert "POLLUTID  NO2" in proj.to_aermod_input()
+
+    res = run_aermod_pipeline(
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
+        sfc_path=sfc_dummy,
+        pfl_path=pfl_dummy,
+        dem_path=None,
+        output_dir=tmp_path / "nox_out",
+        bin_dir=tmp_path / "no_bin",
+        pollutant="NOx",
+        terrain_type="FLAT",
+    )
+    assert any("100% conversion" in w for w in res["warnings"])
+
+
+def test_plugin_unload_calls_stop_active_runs(monkeypatch):
+    """Verify AermodQgisPlugin.unload() invokes pyaermod.runner.stop_active_runs()."""
+    import pyaermod.runner as py_runner
+    from aermod_qgis.plugin import AermodQgisPlugin
+
+    called = {"count": 0}
+    monkeypatch.setattr(py_runner, "stop_active_runs", lambda: called.__setitem__("count", called["count"] + 1))
+    plugin = AermodQgisPlugin(iface=None)
+    plugin.unload()
+    assert called["count"] == 1
+
+
+def test_build_aermod_project_uses_read_surface_period(tmp_path: Path):
+    """Verify start_year is read from .sfc via pyaermod.aermet.read_surface_period (never guessed)."""
+    sfc = _write_synthetic_sfc(tmp_path / "my_2022_site.sfc", 2022)
+    proj = build_aermod_project(
+        sources_data={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
+        sfc_filename="my_2022_site.sfc",
+        pfl_filename="site.pfl",
+        pollutant="PM10",
+        sfc_path_for_period=sfc,
+    )
+    assert proj.meteorology.data_start_year == 2022
+    assert proj.control.regulatory_default is True

@@ -59,6 +59,10 @@ class AermodQgisPlugin:
 
     def unload(self):
         """Remove plugin actions and dock widget on plugin unload."""
+        from pyaermod.runner import stop_active_runs
+
+        stop_active_runs()
+
         if not HAS_GUI:
             return
 

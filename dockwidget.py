@@ -90,7 +90,7 @@ from .source_layers import create_or_activate_source_layer, export_qgis_layers_t
 
 
 class AermodExecutionThread(QThread):
-    """Background worker thread to run AERMOD execution without freezing the QGIS GUI."""
+    """Background worker thread running AERMOD via pyaermod.runner.AERMODRunner."""
     finished_signal = pyqtSignal(dict)
     error_signal = pyqtSignal(str)
 
@@ -99,19 +99,21 @@ class AermodExecutionThread(QThread):
         import threading
         self.run_kwargs = dict(run_kwargs)
         self.cancel_event = threading.Event()
-        self.process_holder: List[Any] = [None]
+        self._active_run: Optional[Any] = None
         self.run_kwargs["cancel_event"] = self.cancel_event
-        self.run_kwargs["process_holder"] = self.process_holder
+        self.run_kwargs["on_run_started"] = self._set_active_run
+
+    def _set_active_run(self, run_handle: Any):
+        self._active_run = run_handle
+        if self.cancel_event.is_set():
+            run_handle.cancel()
 
     def cancel(self):
-        """Signal cancellation and immediately kill running subprocess."""
+        """Signal cancellation and stop the active pyaermod AERMODRun cleanly."""
         self.cancel_event.set()
-        proc = self.process_holder[0] if self.process_holder else None
-        if proc is not None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        run_handle = self._active_run
+        if run_handle is not None:
+            run_handle.cancel()
 
     def run(self):
         try:
@@ -548,6 +550,13 @@ class AermodDockWidget(QDockWidget):
         self.spin_grid_radius.setSuffix(" m")
         form_params.addRow("Receptor Grid Radius:", self.spin_grid_radius)
 
+        self.cmb_terrain_mode = QComboBox()
+        self.cmb_terrain_mode.addItems(["ELEVATED", "FLAT"])
+        self.cmb_terrain_mode.setToolTip(
+            "ELEVATED requires AERMAP and a DEM (Phase 2). Select FLAT only when flat terrain is intended."
+        )
+        form_params.addRow("Terrain Mode:", self.cmb_terrain_mode)
+
         layout.addWidget(grp_params)
 
         btn_run_box = QHBoxLayout()
@@ -697,6 +706,7 @@ class AermodDockWidget(QDockWidget):
             sources_dict = {}
 
         # 2. Invoke core runner in background worker thread to prevent freezing QGIS
+        terrain_mode = self.cmb_terrain_mode.currentText().strip().upper()
         run_kwargs = {
             "sources_geojson_dict": sources_dict,
             "sfc_path": sfc_path,
@@ -708,12 +718,15 @@ class AermodDockWidget(QDockWidget):
             "avg_time": avg_time,
             "grid_spacing": grid_spacing,
             "grid_radius": grid_radius,
+            "terrain_type": terrain_mode,
+            "regulatory_default": True,
             "timeout_seconds": 3600,
         }
 
         self.btn_run.setEnabled(False)
         self.btn_run.setText("Running AERMOD...")
         self.btn_cancel.setEnabled(True)
+        self.txt_run_log.append(f"Terrain Mode: {terrain_mode} | DFAULT: enabled")
         self.txt_run_log.append("Executing AERMOD pipeline in background worker...\n")
 
         if HAS_GUI and hasattr(QThread, "start"):
@@ -732,28 +745,20 @@ class AermodDockWidget(QDockWidget):
 
     def _on_cancel_clicked(self):
         if self._worker:
-            self.txt_run_log.append("\n⚠️ Canceling simulation...")
+            self.txt_run_log.append("\nCanceling AERMOD run via pyaermod AERMODRun.cancel()...")
             try:
                 self._worker.cancel()
-            except Exception:
-                pass
-            try:
-                self._worker.terminate()
             except Exception:
                 pass
             self.btn_run.setEnabled(True)
             self.btn_run.setText("Run AERMOD")
             self.btn_cancel.setEnabled(False)
-            self.txt_run_log.append("Simulation canceled by user.")
+            self.txt_run_log.append("Cancel requested; waiting for process exit.")
 
     def closeEvent(self, event):
         if self._worker:
             try:
                 self._worker.cancel()
-            except Exception:
-                pass
-            try:
-                self._worker.terminate()
             except Exception:
                 pass
         super().closeEvent(event)
@@ -762,8 +767,28 @@ class AermodDockWidget(QDockWidget):
         self.btn_run.setEnabled(True)
         self.btn_run.setText("Run AERMOD")
         self.btn_cancel.setEnabled(False)
-        self.txt_run_log.append(f"\n❌ Execution Error: {err_msg}")
+        self.txt_run_log.append(f"\nExecution Error: {err_msg}")
         QMessageBox.critical(self, "Pipeline Error", f"AERMOD pipeline failed:\n{err_msg}")
+
+    def _log_run_metadata(self, res: Dict[str, Any], indent: str = ""):
+        if res.get("run_dir"):
+            self.txt_run_log.append(f"{indent}Run folder: {res['run_dir']}")
+        self.txt_run_log.append(
+            f"{indent}Terrain: {res.get('terrain_type', 'UNKNOWN')} | "
+            f"DFAULT: {res.get('regulatory_default', True)}"
+        )
+        non_def = res.get("non_default_options") or []
+        if non_def:
+            self.txt_run_log.append(f"{indent}Non-default options: {', '.join(non_def)}")
+        summary = res.get("aermod_result")
+        if summary:
+            self.txt_run_log.append(
+                f"{indent}AERMOD verdict: success={summary.get('success')}, "
+                f"banner={summary.get('finished_successfully')}, "
+                f"fatal={summary.get('fatal_count')}, "
+                f"warn={summary.get('warning_count')}, "
+                f"info={summary.get('informational_count')}"
+            )
 
     def _handle_pipeline_result(self, result: Dict[str, Any], selected_pollutants: List[str], avg_time: str):
         self.btn_run.setEnabled(True)
@@ -772,20 +797,19 @@ class AermodDockWidget(QDockWidget):
 
         # Check if multi-pollutant batch or single
         if "runs" in result:
-            # Multi-pollutant batch result
             for pol, p_res in result["runs"].items():
                 self.txt_run_log.append(f"\n--- Pollutant: {pol} ---")
+                self._log_run_metadata(p_res, indent="  ")
                 for warn in p_res.get("warnings", []):
                     self.txt_run_log.append(f"  [WARNING] {warn}")
                 if p_res.get("ok"):
-                    self.txt_run_log.append(f"  Status: SUCCESS")
-                    # Load contours for each source group
+                    self.txt_run_log.append("  Status: SUCCESS")
                     for grp, grp_info in p_res.get("group_results", {}).items():
                         cpath = grp_info.get("contours_path")
                         if cpath and os.path.isfile(cpath):
                             self._load_contours_layer(cpath, pol, avg_time, grp)
                 else:
-                    self.txt_run_log.append(f"  Status: FAILED")
+                    self.txt_run_log.append("  Status: FAILED")
                     for err in p_res.get("errors", []):
                         self.txt_run_log.append(f"  [ERROR] {err}")
 
@@ -804,7 +828,7 @@ class AermodDockWidget(QDockWidget):
                 )
 
         else:
-            # Single pollutant run result
+            self._log_run_metadata(result)
             for warn in result.get("warnings", []):
                 self.txt_run_log.append(f"[WARNING] {warn}")
 
@@ -820,7 +844,6 @@ class AermodDockWidget(QDockWidget):
                 return
 
             self.txt_run_log.append("\n=== Simulation Finished Successfully! ===")
-            # Load contours for all source groups
             for grp, grp_info in result.get("group_results", {}).items():
                 cpath = grp_info.get("contours_path")
                 if cpath and os.path.isfile(cpath):
@@ -830,6 +853,7 @@ class AermodDockWidget(QDockWidget):
                 self,
                 "Simulation Complete",
                 f"AERMOD run completed successfully!\n"
+                f"Run folder:\n{result.get('run_dir', '')}\n"
                 f"Results saved to:\n{result['csv_path']}\n"
                 f"Per-group dispersion contours loaded onto QGIS canvas.",
             )
