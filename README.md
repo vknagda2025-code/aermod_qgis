@@ -34,7 +34,7 @@ aermod_qgis/
 ├── bin/
 │   └── README.md               # Instructions to place official EPA aermod.exe and aermap.exe here
 ├── tests/
-│   └── test_core.py            # Pytest unit tests for all core modules (53 tests)
+│   └── test_core.py            # Pytest unit tests for all core modules (57 tests)
 ├── MANUAL.md                   # Complete Installation & User Manual
 ├── requirements.txt            # pyaermod, pandas, openpyxl, numpy, matplotlib, pyproj, pytest
 └── README.md                   # Windows 11 installation and user guide
@@ -45,9 +45,9 @@ aermod_qgis/
 ## Priority 1 Features Included
 
 ### 1. Pre-Run Validation & Readable Error Checks
-- **Pre-Execution Linting**: Catches missing or zero stack release heights, temperatures, velocities, and diameters (no silent arbitrary defaults), negative emission rates, non-projected/imperial CRSs, and invalid/empty `.sfc` or `.pfl` files *before* invoking `aermod.exe`.
+- **Pre-Execution Linting**: Catches missing or zero stack release heights, temperatures, velocities, and diameters (no silent arbitrary defaults), duplicate source IDs (case-insensitive, before splitting bent roads), negative emission rates, non-projected/imperial CRSs, and invalid/empty `.sfc` or `.pfl` files *before* invoking `aermod.exe`.
 - **AERMOD Output Parser**: Instead of forcing environmental consultants to hunt through thousands of lines in raw `aermod.out` files, the plugin extracts only `FATAL` and `WARNING` messages (including meteorological runtime errors such as `MX E450`) and surfaces them in a readable pop-up dialog and log panel.
-- **EPA Binary Verification**: Requires official `AERMOD FINISHES SUCCESSFULLY` completion status from compiled US EPA executables.
+- **Run Completion Check**: Requires the `AERMOD FINISHES SUCCESSFULLY` completion banner in `aermod.out`. Note: numerical comparison against published US EPA test-case concentrations is still pending.
 
 ### 2. Source Groups (`SRCGROUP`) & Per-Group Contours
 - **Source Apportionment**: Tag any source with a group tag (e.g., `MINING`, `HAUL_RD`, `CHP`, `ALL`). Group tags are automatically sanitized to EPA AERMOD's 8-character keyword limit.
@@ -55,7 +55,7 @@ aermod_qgis/
 
 ### 3. Excel Import / Export for Emission Sources (AERMOD View Style)
 - **Export Template**: Click **Export Sources to Excel** to export the entire digitised inventory into an `.xlsx` workbook with dedicated sheets for `PROJECT_INFO`, `POINT`, `LINE`, `AREAPOLY`, and `OPENPIT`.
-- **Custom Polygon Preservation**: `OPENPIT` custom polygon geometries (trapezoids, diamonds, irregular quarry shapes) are recorded in the `vertices` column and strictly preserved during re-import.
+- **Custom Polygon Storage & Move Support**: `OPENPIT` polygon shapes are recorded in the `vertices` column; shifting `x`/`y` in Excel translates the vertices while keeping shape (note: AERMOD itself models `OPENPIT` sources as axis-aligned bounding boxes).
 - **Strict Coordinate Validation**: Coordinate typos (e.g., `65O500` with the letter O) halt import immediately, identifying the exact sheet name, row number, and source ID.
 - **Import Back to QGIS**: Click **Import Sources from Excel** to populate native QGIS layers with full geometry and attributes intact, operating within an undoable edit session.
 
@@ -64,8 +64,10 @@ aermod_qgis/
 - **Clean Segregation**: Runs are executed in clean, dedicated subdirectories (`<output_dir>/PM10/`, `<output_dir>/PM2.5/`, etc.) with properly formatted AERMOD keywords (`PM10`, `PM25`, `SO2`, `NO2`).
 
 ### 5. Process Management & Instant Subprocess Cancellation
-- **Asynchronous Execution**: AERMOD simulation runs inside a background worker thread (`QThread`) using `subprocess.Popen`.
-- **Zero Orphaned Processes**: Clicking **Cancel**, closing the DockWidget, or unloading the plugin sends an immediate `proc.kill()` to terminate `aermod.exe` / `aermap.exe`, eliminating orphan background processes and file contention.
+- **Asynchronous Execution**: AERMOD runs inside a background worker thread (`QThread`) using `subprocess.Popen` with `stdout`/`stderr` redirected to `subprocess.DEVNULL` so unread pipe buffers cannot hang multi-year runs.
+- **Zero Orphaned Processes**: Clicking **Cancel**, closing the DockWidget, or unloading the plugin sends an immediate `proc.kill()` to terminate `aermod.exe`.
+
+> **Known Limits for EIA Use**: Terrain is currently `FLAT` (`AERMAP` is not yet wired in), the built-in Excel met converter uses fixed screening guesses (use `AERMET` output for regulatory submissions), irregular `OPENPIT` polygons are converted to bounding boxes in `aermod.inp`, contour holes are filled, and numerical agreement with published EPA test-case concentrations has not yet been verified.
 
 ---
 
@@ -193,7 +195,7 @@ To run the automated headless test suite:
 pytest tests/test_core.py -v
 ```
 
-All 53 core test scenarios execute headlessly without QGIS or PyQt:
+All 57 core test scenarios execute headlessly without QGIS or PyQt:
 1. `test_schema_definitions`: Schema verification with `src_group` and multi-pollutant fields
 2. `test_schema_attribute_validation`: Attribute coercion, sanitization, and defaults
 3. `test_excel_to_sfc_pfl_24hr_synthetic`: 24-hr met conversion, 1-24 hour convention, calm handling
@@ -245,5 +247,9 @@ All 53 core test scenarios execute headlessly without QGIS or PyQt:
 49. `test_long_road_names_no_collision`: Generates collision-free $\le 12$-character IDs for multi-segment lines with similar names
 50. `test_duplicate_road_vertices_filtered`: Filters consecutive duplicate/double-click vertices in polyline road geometries
 51. `test_point_source_missing_stack_params_fail_pre_run`: Halts pre-run validation if stack height, temperature, velocity, or diameter are omitted
-52. `test_subprocess_cancel_kills_process`: Verifies `proc.kill()` cleanly terminates running subprocess on cancellation
-53. `test_real_epa_aermod_end_to_end_run`: Full end-to-end execution of official compiled US EPA AERMOD binary with `AERMOD FINISHES SUCCESSFULLY` and contours
+52. `test_subprocess_cancel_kills_process`: Launches a fake sleeping subprocess, waits until running, cancels it, and confirms child PID is killed
+53. `test_real_epa_aermod_end_to_end_run`: Optional integration test (skipped if `/usr/local/bin/aermod` is absent) checking input acceptance, run completion banner, and non-zero output — not yet a numerical EPA benchmark
+54. `test_large_stdout_stderr_does_not_hang`: Emits ~150 KB each to stdout/stderr from a fake binary to confirm `DEVNULL` prevents pipe deadlock
+55. `test_openpit_move_xy_in_excel_translates_vertices`: Confirms moving `x`/`y` of an `OPENPIT` in Excel translates its polygon vertices while preserving shape
+56. `test_duplicate_bent_road_names_blocked`: Blocks duplicate source IDs (case-insensitive) across bent roads before splitting
+57. `test_midnight_warning_suppressed_for_start_of_hour`: Confirms midnight `00:00` warning only appears under `end_of_hour`, not `start_of_hour`

@@ -637,8 +637,11 @@ def test_aermod_runner_plotfile_parsing_to_csv_and_geojson(tmp_path: Path):
 # =============================================================================
 # 6. Multi-Pollutant & Graceful Missing Binary Tests
 # =============================================================================
-def test_run_multi_pollutant_pipeline_batch_directory_structure(tmp_path: Path):
+def test_run_multi_pollutant_pipeline_batch_directory_structure(tmp_path: Path, monkeypatch):
     """Verify that run_multi_pollutant_pipeline generates clean subdirectories and deck for each chemical."""
+    import aermod_qgis.core.aermod_runner as runner_mod
+    monkeypatch.setattr(runner_mod.shutil, "which", lambda *_args, **_kwargs: None)
+
     sfc_dummy = tmp_path / "test.sfc"
     pfl_dummy = tmp_path / "test.pfl"
     sfc_dummy.write_text("DUMMY SFC DATA")
@@ -675,14 +678,17 @@ def test_run_multi_pollutant_pipeline_batch_directory_structure(tmp_path: Path):
         assert f"POLLUTID  {expected_pol_id}" in content
 
 
-def test_run_aermod_pipeline_graceful_missing_binary(tmp_path: Path):
+def test_run_aermod_pipeline_graceful_missing_binary(tmp_path: Path, monkeypatch):
     """Verify that run_aermod_pipeline safely reports missing aermod.exe without crashing."""
+    import aermod_qgis.core.aermod_runner as runner_mod
+    monkeypatch.setattr(runner_mod.shutil, "which", lambda *_args, **_kwargs: None)
+
     sfc_dummy = tmp_path / "test.sfc"
     pfl_dummy = tmp_path / "test.pfl"
     sfc_dummy.write_text("DUMMY SFC")
     pfl_dummy.write_text("DUMMY PFL")
 
-    empty_bin_dir = tmp_path / "empty_bin"
+    empty_bin_dir = tmp_path / "no_bin"
     empty_bin_dir.mkdir()
 
     run_dir = tmp_path / "run"
@@ -858,8 +864,11 @@ def test_pollutant_specific_emission_rates():
     assert "15.0" in content_so2
 
 
-def test_dem_fallback_to_flat_when_aermap_absent(tmp_path: Path):
+def test_dem_fallback_to_flat_when_aermap_absent(tmp_path: Path, monkeypatch):
     """Item 6: Verify FLAT terrain mode is preserved when DEM is provided but AERMAP is absent."""
+    import aermod_qgis.core.aermod_runner as runner_mod
+    monkeypatch.setattr(runner_mod.shutil, "which", lambda *_args, **_kwargs: None)
+
     sfc_dummy = tmp_path / "test.sfc"
     pfl_dummy = tmp_path / "test.pfl"
     dem_dummy = tmp_path / "dem.tif"
@@ -873,7 +882,7 @@ def test_dem_fallback_to_flat_when_aermap_absent(tmp_path: Path):
         pfl_path=pfl_dummy,
         dem_path=dem_dummy,
         output_dir=tmp_path / "flat_run",
-        bin_dir=tmp_path / "empty_bin",
+        bin_dir=tmp_path / "no_bin",
     )
     assert any("FLAT terrain" in w for w in res["warnings"])
     inp_content = (tmp_path / "flat_run" / "aermod.inp").read_text()
@@ -1915,30 +1924,78 @@ def test_point_source_missing_stack_params_fail_pre_run(tmp_path: Path):
 
 
 def test_subprocess_cancel_kills_process(tmp_path: Path):
-    """High 1: Verify that cancel_event terminates pipeline run cleanly."""
+    """High 1: Verify that cancel_event kills an actually running subprocess mid-run."""
+    import os
+    import sys
     import threading
+    import time
 
     sfc_dummy = tmp_path / "site.sfc"
     pfl_dummy = tmp_path / "site.pfl"
     sfc_dummy.write_text("DUMMY SFC")
     pfl_dummy.write_text("DUMMY PFL")
 
-    cancel_event = threading.Event()
-    cancel_event.set()  # Pre-cancelled
-
-    res = run_aermod_pipeline(
-        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
-        sfc_path=sfc_dummy,
-        pfl_path=pfl_dummy,
-        dem_path=None,
-        output_dir=tmp_path / "cancel_run",
-        bin_dir="/usr/local/bin",
-        pollutant="PM10",
-        cancel_event=cancel_event,
+    fake_bin_dir = tmp_path / "fake_bin"
+    fake_bin_dir.mkdir()
+    pid_file = tmp_path / "child.pid"
+    sleeper_py = tmp_path / "sleeper.py"
+    sleeper_py.write_text(
+        f"import os, pathlib, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        f"time.sleep(30)\n",
+        encoding="utf-8",
     )
+
+    if os.name == "nt":
+        fake_exe = fake_bin_dir / "aermod.exe"
+        # Windows tests normally use a native executable; fall back to monkeypatching if needed.
+        pytest.skip("Fake POSIX shebang script not applicable on Windows")
+    else:
+        fake_exe = fake_bin_dir / "aermod"
+        fake_exe.write_text(f"#!/bin/sh\nexec {sys.executable} {sleeper_py}\n", encoding="utf-8")
+        fake_exe.chmod(0o755)
+
+    cancel_event = threading.Event()
+    holder = []
+    result_box = {}
+
+    def _run():
+        result_box["res"] = run_aermod_pipeline(
+            sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
+            sfc_path=sfc_dummy,
+            pfl_path=pfl_dummy,
+            dem_path=None,
+            output_dir=tmp_path / "cancel_run",
+            bin_dir=fake_bin_dir,
+            pollutant="PM10",
+            cancel_event=cancel_event,
+            process_holder=holder,
+            timeout_seconds=15,
+        )
+
+    t = threading.Thread(target=_run)
+    t.start()
+
+    # Wait until the child process has genuinely started and recorded its PID
+    deadline = time.time() + 5.0
+    while not pid_file.is_file() and time.time() < deadline:
+        time.sleep(0.05)
+    assert pid_file.is_file(), "Fake binary did not start in time"
+    child_pid = int(pid_file.read_text().strip())
+
+    # Now cancel while running
+    cancel_event.set()
+    t.join(timeout=5.0)
+    assert not t.is_alive(), "Runner thread did not terminate promptly after cancel"
+
+    res = result_box["res"]
     assert res["ok"] is False
     assert res.get("cancelled") is True
     assert any("cancelled" in err.lower() for err in res["errors"])
+
+    # Confirm the child PID is no longer alive
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
 
 
 def test_real_epa_aermod_end_to_end_run(tmp_path: Path):
@@ -2089,6 +2146,168 @@ def test_real_epa_aermod_end_to_end_run(tmp_path: Path):
         assert grp in grp_res, f"Expected group '{grp}' in group_results"
         assert Path(grp_res[grp]["csv_path"]).is_file()
         assert Path(grp_res[grp]["contours_path"]).is_file()
+
+
+def test_large_stdout_stderr_does_not_hang(tmp_path: Path):
+    """Critical: Verify heavy stdout/stderr output (>100 KB) does not deadlock via unread pipes."""
+    import os
+    import sys
+
+    if os.name == "nt":
+        pytest.skip("Fake POSIX shebang script not applicable on Windows")
+
+    sfc_dummy = tmp_path / "site.sfc"
+    pfl_dummy = tmp_path / "site.pfl"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+
+    fake_bin_dir = tmp_path / "noisy_bin"
+    fake_bin_dir.mkdir()
+    noisy_py = tmp_path / "noisy.py"
+    noisy_py.write_text(
+        "import pathlib, sys\n"
+        "chunk = 'PROGRESS: processing year block line 1234567890\\n' * 3000\n"  # ~150 KB each
+        "sys.stdout.write(chunk)\n"
+        "sys.stdout.flush()\n"
+        "sys.stderr.write(chunk)\n"
+        "sys.stderr.flush()\n"
+        "pathlib.Path('aermod.out').write_text('   AERMOD Finishes Successfully\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    fake_exe = fake_bin_dir / "aermod"
+    fake_exe.write_text(f"#!/bin/sh\nexec {sys.executable} {noisy_py}\n", encoding="utf-8")
+    fake_exe.chmod(0o755)
+
+    status = run_aermod_pipeline(
+        sources_geojson_dict={"POINT": [{"source_id": "P1", "x": 100, "y": 100, "emis_rate": 1.0, "release_h": 20.0, "temp_k": 350.0, "exit_vel": 10.0, "diam_m": 1.0}]},
+        sfc_path=sfc_dummy,
+        pfl_path=pfl_dummy,
+        dem_path=None,
+        output_dir=tmp_path / "noisy_run",
+        bin_dir=fake_bin_dir,
+        pollutant="PM10",
+        timeout_seconds=10,
+    )
+    # No timeout / hang; aermod.out reported success (no plotfile needed for pipe hang check)
+    assert not any("timed out" in e.lower() for e in status["errors"])
+    assert (tmp_path / "noisy_run" / "aermod.out").is_file()
+
+
+def test_openpit_move_xy_in_excel_translates_vertices(tmp_path: Path):
+    """Medium: Verify moving x/y of an OPENPIT in Excel translates its polygon vertices while keeping shape."""
+    import openpyxl
+    from aermod_qgis.core.source_excel import export_sources_to_excel, import_sources_from_excel
+
+    diamond_verts = [(650000.0, 2500000.0), (650500.0, 2500500.0), (650000.0, 2501000.0), (649500.0, 2500500.0)]
+    sources_in = {
+        "crs": "EPSG:32643",
+        "OPENPIT": [{
+            "source_id": "PIT_MOVE",
+            "src_group": "MINING",
+            "x": 650000.0,
+            "y": 2500500.0,
+            "emis_rate": 5.0,
+            "release_h": 0.0,
+            "x_dimension": 1000.0,
+            "y_dimension": 1000.0,
+            "pit_depth": 30.0,
+            "vertices": diamond_verts,
+        }],
+    }
+    out_xlsx = tmp_path / "pit_move.xlsx"
+    export_sources_to_excel(sources_in, out_xlsx)
+
+    # Shift x by +5000 m and y by -2000 m in Excel without changing dimensions
+    wb = openpyxl.load_workbook(out_xlsx)
+    ws = wb["OPENPIT"]
+    headers = [cell.value for cell in ws[1]]
+    x_col = headers.index("x") + 1
+    y_col = headers.index("y") + 1
+    ws.cell(row=2, column=x_col, value=float(ws.cell(row=2, column=x_col).value) + 5000.0)
+    ws.cell(row=2, column=y_col, value=float(ws.cell(row=2, column=y_col).value) - 2000.0)
+    wb.save(out_xlsx)
+
+    imported = import_sources_from_excel(out_xlsx)
+    pit = imported["OPENPIT"][0]
+    assert pit["x"] == 655000.0
+    assert pit["y"] == 2498500.0
+    assert pit.get("_dimensions_edited") is False
+    expected_verts = [(vx + 5000.0, vy - 2000.0) for vx, vy in diamond_verts]
+    assert pit["vertices"] == expected_verts
+
+
+def test_duplicate_bent_road_names_blocked(tmp_path: Path):
+    """Medium: Two bent roads with the same source_id must fail pre-run validation before splitting."""
+    sfc_dummy = tmp_path / "valid.sfc"
+    pfl_dummy = tmp_path / "valid.pfl"
+    sfc_dummy.write_text("DUMMY SFC")
+    pfl_dummy.write_text("DUMMY PFL")
+
+    sources = {
+        "LINE": [
+            {
+                "source_id": "RD",
+                "src_group": "HAUL",
+                "emis_rate": 2.0,
+                "width_m": 10.0,
+                "vertices": [(500000.0, 2500000.0), (500100.0, 2500000.0), (500200.0, 2500100.0)],
+            },
+            {
+                "source_id": "rd",  # Case-insensitive duplicate
+                "src_group": "HAUL",
+                "emis_rate": 3.0,
+                "width_m": 10.0,
+                "vertices": [(501000.0, 2500000.0), (501100.0, 2500000.0), (501200.0, 2500100.0)],
+            },
+        ]
+    }
+    is_valid, errors, _ = validate_aermod_pre_run(sources, sfc_dummy, pfl_dummy)
+    assert is_valid is False
+    assert any("duplicate source id" in err.lower() and "rd" in err.lower() for err in errors)
+
+
+def test_midnight_warning_suppressed_for_start_of_hour(tmp_path: Path):
+    """Medium: Midnight 00:00 warning must only appear under end_of_hour, not start_of_hour."""
+    import warnings
+    from aermod_qgis.core.met_converter import (
+        validate_and_clean_met_dataframe,
+        validate_met_excel,
+        excel_to_sfc_pfl,
+    )
+
+    dates = pd.date_range("2025-01-01 00:00:00", periods=24, freq="h")
+    df = pd.DataFrame({
+        "datetime": dates,
+        "wd": [180.0] * 24,
+        "ws": [3.0] * 24,
+        "temp_c": [20.0] * 24,
+        "rh": [60.0] * 24,
+        "cloud": [3.0] * 24,
+    })
+    matched = {"datetime": "datetime", "wd": "wd", "ws": "ws", "temp_c": "temp_c", "rh": "rh", "cloud": "cloud"}
+
+    # 1. Direct dataframe QA/QC check
+    _, rep_start = validate_and_clean_met_dataframe(df, matched, hour_convention="start_of_hour")
+    assert not any("First record starts at 00:00" in f.message for f in rep_start.warnings)
+
+    _, rep_end = validate_and_clean_met_dataframe(df, matched, hour_convention="end_of_hour")
+    assert any("First record starts at 00:00" in f.message for f in rep_end.warnings)
+
+    # 2. Excel wrapper check (validate_met_excel + excel_to_sfc_pfl)
+    xlsx_path = tmp_path / "midnight.xlsx"
+    df.to_excel(xlsx_path, index=False)
+
+    rep_xl_start = validate_met_excel(xlsx_path, hour_convention="start_of_hour")
+    assert not any("First record starts at 00:00" in f.message for f in rep_xl_start.warnings)
+
+    rep_xl_end = validate_met_excel(xlsx_path, hour_convention="end_of_hour")
+    assert any("First record starts at 00:00" in f.message for f in rep_xl_end.warnings)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        excel_to_sfc_pfl(xlsx_path, tmp_path / "met_start", lat=20.0, lon=78.0, hour_convention="start_of_hour")
+    assert not any("First met record starts at 00:00" in str(w.message) for w in caught)
+
 
 
 

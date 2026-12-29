@@ -450,8 +450,34 @@ def import_sources_from_excel(
                     if user_y_dim is not None and abs(user_y_dim - calc_y_dim) > 0.5:
                         dims_edited = True
 
-                    attrs["x"] = float(raw_x) if (not is_blank_or_null(raw_x)) else calc_x
-                    attrs["y"] = float(raw_y) if (not is_blank_or_null(raw_y)) else calc_y
+                    if not is_blank_or_null(raw_x):
+                        try:
+                            user_x = float(raw_x)
+                        except (ValueError, TypeError) as exc:
+                            raise ValueError(
+                                f"Sheet '{matching_sheet}' Row {idx+2}: Non-numeric 'x' coordinate for OPENPIT source '{raw_sid}'."
+                            ) from exc
+                    else:
+                        user_x = calc_x
+
+                    if not is_blank_or_null(raw_y):
+                        try:
+                            user_y = float(raw_y)
+                        except (ValueError, TypeError) as exc:
+                            raise ValueError(
+                                f"Sheet '{matching_sheet}' Row {idx+2}: Non-numeric 'y' coordinate for OPENPIT source '{raw_sid}'."
+                            ) from exc
+                    else:
+                        user_y = calc_y
+
+                    dx = user_x - calc_x
+                    dy = user_y - calc_y
+                    if abs(dx) > 0.5 or abs(dy) > 0.5:
+                        verts = [(vx + dx, vy + dy) for vx, vy in verts]
+                        attrs["vertices"] = verts
+
+                    attrs["x"] = user_x
+                    attrs["y"] = user_y
                     attrs["x_dimension"] = user_x_dim if (user_x_dim is not None) else calc_x_dim
                     attrs["y_dimension"] = user_y_dim if (user_y_dim is not None) else calc_y_dim
                     attrs["_dimensions_edited"] = dims_edited

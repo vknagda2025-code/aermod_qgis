@@ -742,6 +742,52 @@ def _normalize_sources(
     return pyaermod_sources, bbox, group_mapping
 
 
+def _find_duplicate_source_ids(sources_data: Any) -> List[str]:
+    """Detect duplicate source IDs across raw input sources (case-insensitive), before line splitting."""
+    seen: Set[str] = set()
+    duplicates: List[str] = []
+    dup_set: Set[str] = set()
+
+    def _check_id(raw_sid: str) -> None:
+        key = str(raw_sid).strip().upper()
+        if not key:
+            return
+        if key in seen:
+            if key not in dup_set:
+                dup_set.add(key)
+                duplicates.append(raw_sid)
+        else:
+            seen.add(key)
+
+    if isinstance(sources_data, dict) and sources_data.get("type") == "FeatureCollection":
+        for idx, feat in enumerate(sources_data.get("features", [])):
+            geom = feat.get("geometry", {})
+            gtype = geom.get("type", "")
+            props = feat.get("properties", {})
+            stype = str(props.get("source_type", "")).upper()
+            if not stype:
+                if gtype == "Point":
+                    stype = "POINT"
+                elif gtype in ("LineString", "MultiLineString"):
+                    stype = "LINE"
+                elif gtype == "Polygon":
+                    stype = "AREAPOLY"
+                else:
+                    stype = "POINT"
+            attrs = validate_attributes(stype, props, prefix_id=f"{stype}_{idx+1}")
+            _check_id(attrs["source_id"])
+    elif isinstance(sources_data, dict):
+        for stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT"):
+            items = sources_data.get(stype, [])
+            if not isinstance(items, list):
+                continue
+            for idx, item in enumerate(items):
+                attrs = validate_attributes(stype, item, prefix_id=f"{stype}_{idx+1}")
+                _check_id(attrs["source_id"])
+
+    return duplicates
+
+
 def validate_aermod_pre_run(
     sources_data: Any,
     sfc_path: Optional[Union[str, Path]] = None,
@@ -754,6 +800,7 @@ def validate_aermod_pre_run(
     Checks:
     - Geographic degree CRS (EPSG:4326) blocked
     - Empty source inventory blocked
+    - Duplicate source IDs blocked (before splitting bent roads)
     - Source ID length <= 12 chars and valid characters
     - Non-positive or missing stack release heights (release_h <= 0)
     - Missing or invalid stack temperature, velocity, or diameter
@@ -789,7 +836,15 @@ def validate_aermod_pre_run(
         elif pfl_file.stat().st_size == 0:
             errors.append(f"Profile met file (.pfl) is empty (0 bytes): {pfl_path}")
 
-    # 3. Source inventory checks
+    # 3. Duplicate source ID check (before splitting bent roads into segments)
+    dup_ids = _find_duplicate_source_ids(sources_data)
+    for dup_sid in dup_ids:
+        errors.append(
+            f"Duplicate source ID '{dup_sid}': Every source must have a unique source_id "
+            f"(case-insensitive) before running AERMOD."
+        )
+
+    # 4. Source inventory checks
     pyaermod_sources, bbox, _ = _normalize_sources(sources_data, pollutant=pollutant)
     if not pyaermod_sources:
         errors.append("No emission sources provided. At least one POINT, LINE, AREAPOLY, or OPENPIT source is required.")
@@ -1375,7 +1430,7 @@ def run_aermod_pipeline(
         if cand.is_file():
             aermod_bin = cand
             break
-    if not aermod_bin and "empty" not in str(bin_directory).lower():
+    if not aermod_bin:
         sys_which = shutil.which("aermod.exe") or shutil.which("aermod")
         if sys_which:
             aermod_bin = Path(sys_which)
@@ -1400,16 +1455,17 @@ def run_aermod_pipeline(
             "errors": errors,
         }
 
-    # Execute aermod.exe and verify exit code with cancel support
+    # Execute aermod.exe and verify exit code with cancel support.
+    # Redirect stdout/stderr to DEVNULL because an unread PIPE fills up
+    # (as small as ~4 KB on Windows / ~64 KB on Linux) and stalls long runs.
     proc = None
     start_time = time.time()
     try:
         proc = subprocess.Popen(
             [str(aermod_bin)],
             cwd=str(out_dir),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         if process_holder is not None:
             if isinstance(process_holder, list):
@@ -1459,7 +1515,7 @@ def run_aermod_pipeline(
                 }
             time.sleep(0.05)
 
-        stdout_data, stderr_data = proc.communicate()
+        proc.wait()
         if proc.returncode != 0:
             errors.append(f"AERMOD binary exited with non-zero exit code: {proc.returncode}")
     except Exception as exc:

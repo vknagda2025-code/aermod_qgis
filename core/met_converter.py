@@ -211,6 +211,7 @@ def validate_and_clean_met_dataframe(
     matched_cols: Dict[str, str],
     dayfirst: bool = True,
     date_format: Optional[str] = None,
+    hour_convention: str = "end_of_hour",
 ) -> Tuple[pd.DataFrame, MetQAQCReport]:
     """Perform rigorous physical range and continuity QA/QC on met data.
 
@@ -221,6 +222,8 @@ def validate_and_clean_met_dataframe(
         matched_cols: Dictionary mapping standard names to actual columns.
         dayfirst: Whether to interpret the first value in ambiguous dates as the day (DD/MM/YYYY).
         date_format: Optional explicit strftime format string (e.g. "%d/%m/%Y %H:%M").
+        hour_convention: Timestamp convention: 'end_of_hour' (default, 00:00 = Hour 24 prev day)
+            or 'start_of_hour' (00:00 = Hour 1 same day).
 
     Returns:
         Tuple of (cleaned_df, qa_qc_report)
@@ -320,8 +323,9 @@ def validate_and_clean_met_dataframe(
                         )
                     )
 
-    # Check if first timestamp starts at midnight 00:00
-    if valid_indices:
+    # Check if first timestamp starts at midnight 00:00 (only relevant for end_of_hour convention)
+    is_start_of_hour = str(hour_convention).strip().lower() in ("start_of_hour", "start", "0_indexed")
+    if valid_indices and not is_start_of_hour:
         first_idx = valid_indices[0]
         first_d = parsed_dates[first_idx]
         if first_d.hour == 0 and first_d.minute == 0:
@@ -744,7 +748,7 @@ def validate_met_excel(
         return rep
 
     _, report = validate_and_clean_met_dataframe(
-        df, matched_cols, dayfirst=dayfirst, date_format=date_format
+        df, matched_cols, dayfirst=dayfirst, date_format=date_format, hour_convention=hour_convention
     )
     return report
 
@@ -837,7 +841,7 @@ def excel_to_sfc_pfl(
 
     # Perform comprehensive QA/QC Audit
     clean_df, report = validate_and_clean_met_dataframe(
-        df, matched_cols, dayfirst=dayfirst, date_format=date_format
+        df, matched_cols, dayfirst=dayfirst, date_format=date_format, hour_convention=hour_convention
     )
 
     # If any FATAL errors exist, abort conversion and point specifically to the errors
