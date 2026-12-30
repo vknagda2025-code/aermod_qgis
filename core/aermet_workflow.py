@@ -27,6 +27,7 @@ import numbers
 from pathlib import Path
 import re
 import shutil
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import uuid
 
@@ -50,7 +51,18 @@ from pyaermod.aermet import (
     read_surface_file,
     read_surface_period,
 )
-from pyaermod.aermet_runner import AERMETRunResult, run_aermet_pipeline
+from pyaermod.aermet_runner import (
+    AERMETRunner,
+    AERMETRunResult,
+    _FINISHED_SUCCESSFULLY,
+    _FINISHED_UNSUCCESSFULLY,
+    _job_files,
+    _read_text,
+    _summary_counts,
+    parse_aermet_messages,
+    read_aermet_messages,
+)
+from .process_control import run_cancellable_process
 from pyaermod.met_ingest import MMIFConfig
 
 # Missing value sentinel written to fixed-format ONSITE files (no gap filling)
@@ -290,35 +302,81 @@ def _compute_sfc_stats(sfc_path: Path) -> Dict[str, Any]:
             "total_hours": 0,
             "calm_hours": 0,
             "calm_pct": 0.0,
+            "missing_any_hours": 0,
+            "missing_any_pct": 0.0,
             "missing_ws_hours": 0,
             "missing_ws_pct": 0.0,
+            "missing_wd_hours": 0,
+            "missing_wd_pct": 0.0,
             "missing_temp_hours": 0,
             "missing_temp_pct": 0.0,
             "missing_h_hours": 0,
             "missing_h_pct": 0.0,
+            "missing_ustar_hours": 0,
+            "missing_ustar_pct": 0.0,
+            "missing_l_hours": 0,
+            "missing_l_pct": 0.0,
+            "missing_ccvr_hours": 0,
+            "missing_ccvr_pct": 0.0,
         }
 
     ws = df["wind_speed"]
+    wd = df["wind_dir"]
     temp = df["temp"]
     h_col = df["H"]
+    ustar = df["ustar"]
+    l_col = df["L"]
 
-    # In AERMET/AERMOD .SFC output: calm wind speed == 0.0; missing ws is 999.0 or < 0;
-    # missing temp is 999.0 or <= 0 K; missing sensible heat flux H is -999.0.
-    calm_hours = int((ws == 0.0).sum())
-    missing_ws = int(((ws >= 900.0) | (ws < 0.0)).sum())
-    missing_temp = int(((temp >= 900.0) | (temp <= 0.0)).sum())
-    missing_h = int((h_col <= -900.0).sum())
+    # In AERMET/AERMOD .SFC output:
+    # - Calm wind speed == 0.0 (processed by AERMOD's calm routine, not missing)
+    # - Missing ws: >= 900 or < 0 (999.0); wd: >= 900 or < 0 (999.0)
+    # - Missing temp: >= 900 or <= 0 K (999.0)
+    # - Missing PBL parameters: H <= -900 (-999.0), ustar <= -9 (-9.0), L <= -90000 (-99999.0)
+    # - Missing cloud cover (if present): ccvr >= 90 (99)
+    # Note: Zic == -999 at night is normal (stable boundary layer), so NOT counted as missing.
+    calm_mask = ws == 0.0
+    miss_ws_mask = (ws >= 900.0) | (ws < 0.0)
+    miss_wd_mask = (wd >= 900.0) | (wd < 0.0)
+    miss_temp_mask = (temp >= 900.0) | (temp <= 0.0)
+    miss_h_mask = h_col <= -900.0
+    miss_ustar_mask = ustar <= -9.0
+    miss_l_mask = l_col <= -90000.0
+    miss_ccvr_mask = (df["ccvr"] >= 90) if "ccvr" in df.columns else (ws < -1e99)
+
+    miss_any_mask = (
+        miss_ws_mask | miss_wd_mask | miss_temp_mask | miss_h_mask | miss_ustar_mask | miss_l_mask
+    )
+
+    calm_hours = int(calm_mask.sum())
+    missing_any = int(miss_any_mask.sum())
+    missing_ws = int(miss_ws_mask.sum())
+    missing_wd = int(miss_wd_mask.sum())
+    missing_temp = int(miss_temp_mask.sum())
+    missing_h = int(miss_h_mask.sum())
+    missing_ustar = int(miss_ustar_mask.sum())
+    missing_l = int(miss_l_mask.sum())
+    missing_ccvr = int(miss_ccvr_mask.sum())
 
     return {
         "total_hours": total,
         "calm_hours": calm_hours,
         "calm_pct": round(100.0 * calm_hours / total, 2),
+        "missing_any_hours": missing_any,
+        "missing_any_pct": round(100.0 * missing_any / total, 2),
         "missing_ws_hours": missing_ws,
         "missing_ws_pct": round(100.0 * missing_ws / total, 2),
+        "missing_wd_hours": missing_wd,
+        "missing_wd_pct": round(100.0 * missing_wd / total, 2),
         "missing_temp_hours": missing_temp,
         "missing_temp_pct": round(100.0 * missing_temp / total, 2),
         "missing_h_hours": missing_h,
         "missing_h_pct": round(100.0 * missing_h / total, 2),
+        "missing_ustar_hours": missing_ustar,
+        "missing_ustar_pct": round(100.0 * missing_ustar / total, 2),
+        "missing_l_hours": missing_l,
+        "missing_l_pct": round(100.0 * missing_l / total, 2),
+        "missing_ccvr_hours": missing_ccvr,
+        "missing_ccvr_pct": round(100.0 * missing_ccvr / total, 2),
     }
 
 
@@ -424,10 +482,13 @@ def inspect_existing_met_files(
             f"Surface file covers {period.describe()} (< 1 complete year). "
             "AERMOD ANNUAL averages require at least 1 complete year."
         )
-    if stats["missing_ws_pct"] > 10.0:
+    if stats["missing_any_pct"] > 10.0:
         warnings.append(
-            f"Missing wind speed is {stats['missing_ws_pct']:.1f}% "
-            f"({stats['missing_ws_hours']}/{stats['total_hours']} hours)."
+            f"Missing/unusable meteorology is {stats['missing_any_pct']:.2f}% "
+            f"({stats['missing_any_hours']}/{stats['total_hours']} hours; "
+            f"ws={stats['missing_ws_pct']:.2f}%, H={stats['missing_h_pct']:.2f}%, "
+            f"u*={stats['missing_ustar_pct']:.2f}%, L={stats['missing_l_pct']:.2f}%, "
+            f"temp={stats['missing_temp_pct']:.2f}%)."
         )
 
     return {
@@ -458,7 +519,7 @@ def inspect_existing_met_files(
             "heights": list(pfl_header.heights) if pfl_header else [],
         },
         "stats": stats,
-        "missing_pct": stats["missing_ws_pct"],
+        "missing_pct": stats["missing_any_pct"],
         "calm_pct": stats["calm_pct"],
         "warnings": warnings,
         "errors": [],
@@ -1046,6 +1107,7 @@ def run_aermet_workflow(
     # Optional AERMET methods (ADJ_U* OFF unless user explicitly selects)
     adj_ustar: bool = False,
     timeout_seconds: int = 600,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Run EPA AERMET Stage 1 + Stage 2 (METPREP) via ``pyaermod.aermet_runner``.
 
@@ -1092,6 +1154,13 @@ def run_aermet_workflow(
     has_onsite = bool(onsite_excel_path)
     if not has_surface and not has_onsite:
         errors.append("Provide an hourly SURFACE file and/or an on-site Excel (.xlsx) file.")
+    elif has_onsite and not has_surface:
+        errors.append(
+            "On-site Excel cannot be run alone without a cloud/sky-cover source. "
+            "AERMET ONSITE export writes OSYR, OSMO, OSDY, OSHR, WD01, WS01, TT01 only "
+            "(no cloud cover, solar radiation, or delta-T). Provide an hourly SURFACE file "
+            "(e.g., ISHD/CD144/SAMSON/HUSWO/SCRAM/GHCN) alongside on-site Excel."
+        )
 
     # Validate surface inputs if provided
     sf_path: Optional[Path] = None
@@ -1300,16 +1369,83 @@ def run_aermet_workflow(
 
     stage3 = AERMETStage3(**stage3_kwargs)
 
-    # 6. Execute Stage 1 + Stage 2 (METPREP) via pyaermod (NO Stage 2 MERGE!)
-    run_results = run_aermet_pipeline(
-        stage1,
-        None,
-        stage3,
-        working_dir=run_dir,
-        executable_path=aermet_exe,
-        stop_on_failure=True,
-        timeout=timeout_seconds,
-    )
+    # 6. Execute Stage 1 + Stage 2 (METPREP) with live cancellation (NO Stage 2 MERGE!)
+    run_results: List[AERMETRunResult] = []
+    was_cancelled = False
+    for n, cfg in ((1, stage1), (3, stage3.with_inputs_from(stage1))):
+        deck_path = run_dir / f"stage{n}.inp"
+        deck_text = cfg.to_aermet_input()
+        deck_path.write_text(deck_text, encoding="utf-8")
+        job = _job_files(deck_text)
+        report_path = run_dir / job.report if job.report else None
+        message_path = run_dir / job.messages if job.messages else None
+        stdout_path = run_dir / f"stage{n}.subproc.stdout"
+        stderr_path = run_dir / f"stage{n}.subproc.stderr"
+
+        outcome = run_cancellable_process(
+            [str(aermet_exe), deck_path.name],
+            cwd=run_dir,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+            group="aermet",
+            timeout=float(timeout_seconds),
+            cancel_event=cancel_event,
+        )
+        if outcome.cancelled:
+            was_cancelled = True
+            run_results.append(AERMETRunResult(
+                success=False, stage=n, input_file=str(deck_path),
+                return_code=outcome.return_code, runtime_seconds=outcome.runtime_seconds,
+                error_message=f"AERMET stage {n} cancelled by user.",
+            ))
+            break
+        if outcome.launch_error:
+            run_results.append(AERMETRunResult(
+                success=False, stage=n, input_file=str(deck_path),
+                return_code=None, runtime_seconds=outcome.runtime_seconds,
+                error_message=outcome.launch_error,
+            ))
+            break
+        if outcome.timed_out:
+            run_results.append(AERMETRunResult(
+                success=False, stage=n, input_file=str(deck_path),
+                return_code=None, runtime_seconds=outcome.runtime_seconds,
+                error_message=f"AERMET stage {n} timed out after {timeout_seconds}s.",
+            ))
+            break
+
+        out_txt = _read_text(stdout_path)
+        err_txt = _read_text(stderr_path)
+        msgs = parse_aermet_messages(out_txt)
+        if message_path is not None and message_path.is_file():
+            msgs += read_aermet_messages(message_path)
+        counts: Dict[str, int] = {}
+        if report_path is not None and report_path.is_file():
+            counts = _summary_counts(_read_text(report_path))
+        finished = (
+            _FINISHED_SUCCESSFULLY.search(out_txt) is not None
+            and _FINISHED_UNSUCCESSFULLY.search(out_txt) is None
+        )
+        stage_res = AERMETRunResult(
+            success=False,
+            stage=n,
+            input_file=str(deck_path),
+            return_code=outcome.return_code,
+            runtime_seconds=outcome.runtime_seconds,
+            stdout=out_txt,
+            stderr=err_txt,
+            messages=msgs,
+            message_counts=counts,
+            finished_successfully=finished,
+            report_file=str(report_path) if report_path and report_path.is_file() else None,
+            message_file=str(message_path) if message_path and message_path.is_file() else None,
+        )
+        stage_res.success = outcome.return_code == 0 and finished and stage_res.error_count == 0
+        if not stage_res.success:
+            stage_res.error_message = AERMETRunner._failure_reason(stage_res, out_txt, err_txt)
+        run_results.append(stage_res)
+        if not stage_res.success:
+            break
 
     serialized = [_serialize_aermet_result(r) for r in run_results]
     all_messages = [m for sr in serialized for m in sr["messages"]]
@@ -1376,6 +1512,7 @@ def run_aermet_workflow(
             run_errors.append("AERMET pipeline did not complete both Stage 1 and METPREP.")
         return _finalize_aermet({
             "ok": False,
+            "cancelled": was_cancelled,
             "route": "AERMET",
             "run_dir": str(run_dir),
             "stage1_inp": str(run_dir / "stage1.inp"),

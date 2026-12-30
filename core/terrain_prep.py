@@ -15,14 +15,22 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from pyproj import CRS
+from pyproj import CRS, Transformer
 
 from pyaermod import AERMODProject
 from pyaermod.aermap import AERMAPProject, AERMAP_DATUM_CODES
-from pyaermod.terrain import AERMAPOutputParser, AERMAPRunner, TerrainProcessor
+from pyaermod.terrain import AERMAPOutputParser, AERMAPRunner, TerrainProcessor, _read_aermap_verdict
+
+from .process_control import run_cancellable_process
+
+# Common undeclared void sentinel values found in SRTM / ASTER / GeoTIFF DEMs
+_UNDECLARED_VOID_SENTINELS = (-32768.0, -32767.0, -9999.0, -999.0)
+_MIN_PLAUSIBLE_ELEV_M = -500.0
+_MAX_PLAUSIBLE_ELEV_M = 9000.0
 
 # Supported datum aliases mapped onto AERMAP_DATUM_CODES keys
 _DATUM_ALIASES: Dict[str, str] = {
@@ -231,11 +239,50 @@ def _project_bounds_from_aermod(project: AERMODProject) -> Tuple[float, float, f
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def _transform_bounds(
+    bounds: Tuple[float, float, float, float],
+    src_crs_input: Any,
+    dst_crs: CRS,
+) -> Tuple[float, float, float, float]:
+    """Transform the 4 corners of a projected bounding box into ``dst_crs``."""
+    src_crs = CRS.from_user_input(src_crs_input)
+    transformer = Transformer.from_crs(src_crs, dst_crs, always_xy=True)
+    min_x, min_y, max_x, max_y = bounds
+    corners = [(min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y)]
+    txs, tys = zip(*(transformer.transform(x, y) for x, y in corners))
+    return float(min(txs)), float(min(tys)), float(max(txs)), float(max(tys))
+
+
+def _scan_dem_voids(arr: np.ndarray, nodata: Any) -> Tuple[int, int, str]:
+    """Detect declared NoData/NaN voids AND undeclared DEM void sentinels / implausible elevations."""
+    data = arr.astype(float)
+    declared_mask = ~np.isfinite(data)
+    if nodata is not None:
+        declared_mask |= (data == float(nodata))
+    declared_count = int(np.sum(declared_mask))
+
+    undeclared_mask = np.zeros(data.shape, dtype=bool)
+    remaining = ~declared_mask
+    if np.any(remaining):
+        for sentinel in _UNDECLARED_VOID_SENTINELS:
+            if nodata is None or float(nodata) != sentinel:
+                undeclared_mask |= remaining & (data == sentinel)
+        undeclared_mask |= remaining & ((data < _MIN_PLAUSIBLE_ELEV_M) | (data > _MAX_PLAUSIBLE_ELEV_M))
+
+    undeclared_count = int(np.sum(undeclared_mask))
+    detail = ""
+    if undeclared_count > 0:
+        bad_vals = data[undeclared_mask]
+        detail = f"min={float(np.min(bad_vals)):.1f} m, max={float(np.max(bad_vals)):.1f} m"
+    return declared_count, undeclared_count, detail
+
+
 def inspect_and_validate_dem(
     dem_path: Union[str, Path],
     project_bounds: Tuple[float, float, float, float],
     margin_m: float = 0.0,
     expected_datum: Optional[str] = None,
+    project_crs: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Inspect a GeoTIFF DEM with QGIS GDAL and verify coverage, voids, and units.
 
@@ -289,14 +336,24 @@ def inspect_and_validate_dem(
 
             wkt = ds.GetProjection() or ""
             info["crs_wkt"] = wkt
+            req_min_x, req_min_y, req_max_x, req_max_y = min_x_req, min_y_req, max_x_req, max_y_req
+            dem_crs_obj: Optional[CRS] = None
             if wkt:
                 try:
-                    dem_crs = CRS.from_wkt(wkt)
-                    info["datum"] = dem_crs.datum.name if dem_crs.datum else None
-                    if not dem_crs.is_projected:
-                        warnings.append(
-                            f"DEM CRS is geographic ({dem_crs.name}). Confirm AERMAP compatibility or reproject DEM to project UTM CRS."
-                        )
+                    dem_crs_obj = CRS.from_wkt(wkt)
+                    info["datum"] = dem_crs_obj.datum.name if dem_crs_obj.datum else None
+                    if not dem_crs_obj.is_projected:
+                        if project_crs:
+                            req_min_x, req_min_y, req_max_x, req_max_y = _transform_bounds(
+                                (min_x_req, min_y_req, max_x_req, max_y_req), project_crs, dem_crs_obj
+                            )
+                            warnings.append(
+                                f"DEM CRS is geographic ({dem_crs_obj.name}). Transformed project bounds to lat/lon for coverage check."
+                            )
+                        else:
+                            warnings.append(
+                                f"DEM CRS is geographic ({dem_crs_obj.name}), and project_crs was not supplied for bounds reprojection."
+                            )
                     elif expected_datum and info["datum"] and expected_datum.upper() not in info["datum"].upper():
                         warnings.append(
                             f"DEM datum '{info['datum']}' may differ from project datum '{expected_datum}'."
@@ -317,38 +374,42 @@ def inspect_and_validate_dem(
                 )
 
             covers = (
-                dem_min_x <= min_x_req
-                and dem_max_x >= max_x_req
-                and dem_min_y <= min_y_req
-                and dem_max_y >= max_y_req
+                dem_min_x <= req_min_x
+                and dem_max_x >= req_max_x
+                and dem_min_y <= req_min_y
+                and dem_max_y >= req_max_y
             )
             info["covers_project"] = covers
             if not covers:
                 errors.append(
-                    f"DEM extent ({dem_min_x:.1f}, {dem_min_y:.1f}) to ({dem_max_x:.1f}, {dem_max_y:.1f}) "
+                    f"DEM extent ({dem_min_x:.4f}, {dem_min_y:.4f}) to ({dem_max_x:.4f}, {dem_max_y:.4f}) "
                     f"does not cover all sources and receptors with {margin_m:.0f} m margin "
-                    f"(required: ({min_x_req:.1f}, {min_y_req:.1f}) to ({max_x_req:.1f}, {max_y_req:.1f}))."
+                    f"(required: ({req_min_x:.4f}, {req_min_y:.4f}) to ({req_max_x:.4f}, {req_max_y:.4f}))."
                 )
             else:
                 nodata = band.GetNoDataValue()
                 info["nodata_value"] = nodata
-                col_start = max(0, int(math.floor((min_x_req - x0) / dx)))
-                col_end = min(width, int(math.ceil((max_x_req - x0) / dx)))
-                row_a = int(math.floor((max_y_req - y0) / dy))
-                row_b = int(math.ceil((min_y_req - y0) / dy))
+                col_start = max(0, int(math.floor((req_min_x - x0) / dx)))
+                col_end = min(width, int(math.ceil((req_max_x - x0) / dx)))
+                row_a = int(math.floor((req_max_y - y0) / dy))
+                row_b = int(math.ceil((req_min_y - y0) / dy))
                 row_start = max(0, min(row_a, row_b))
                 row_end = min(height, max(row_a, row_b))
                 if col_end > col_start and row_end > row_start:
                     arr = band.ReadAsArray(col_start, row_start, col_end - col_start, row_end - row_start)
                     if arr is not None:
-                        void_mask = ~np.isfinite(arr.astype(float))
-                        if nodata is not None:
-                            void_mask |= (arr == nodata)
-                        void_count = int(np.sum(void_mask))
-                        info["void_count"] = void_count
-                        if void_count > 0:
+                        decl_count, undecl_count, undecl_detail = _scan_dem_voids(arr, nodata)
+                        total_voids = decl_count + undecl_count
+                        info["void_count"] = total_voids
+                        info["undeclared_void_count"] = undecl_count
+                        if decl_count > 0:
                             errors.append(
-                                f"DEM contains {void_count} void/NoData cell(s) inside the source/receptor area."
+                                f"DEM contains {decl_count} void/NoData cell(s) inside the source/receptor area."
+                            )
+                        if undecl_count > 0:
+                            errors.append(
+                                f"DEM contains {undecl_count} undeclared void/implausible elevation cell(s) "
+                                f"({undecl_detail}; check for SRTM/ASTER -32768/-9999 voids without a NoData tag)."
                             )
         finally:
             ds = None
@@ -367,6 +428,21 @@ def inspect_and_validate_dem(
         errors.append(f"gdalinfo failed on DEM '{path}': {(proc.stderr or proc.stdout).strip()}")
         return info
     meta = json.loads(proc.stdout)
+    req_min_x, req_min_y, req_max_x, req_max_y = min_x_req, min_y_req, max_x_req, max_y_req
+    cs_wkt = (meta.get("coordinateSystem") or {}).get("wkt") or ""
+    if cs_wkt:
+        try:
+            dem_crs_obj = CRS.from_wkt(cs_wkt)
+            info["datum"] = dem_crs_obj.datum.name if dem_crs_obj.datum else None
+            if not dem_crs_obj.is_projected and project_crs:
+                req_min_x, req_min_y, req_max_x, req_max_y = _transform_bounds(
+                    (min_x_req, min_y_req, max_x_req, max_y_req), project_crs, dem_crs_obj
+                )
+                warnings.append(
+                    f"DEM CRS is geographic ({dem_crs_obj.name}). Transformed project bounds to lat/lon for coverage check."
+                )
+        except Exception as exc:
+            warnings.append(f"Could not parse DEM CRS metadata from gdalinfo: {exc}")
     corners = meta.get("cornerCoordinates", {})
     ul = corners.get("upperLeft")
     lr = corners.get("lowerRight")
@@ -375,16 +451,16 @@ def inspect_and_validate_dem(
         dem_min_y, dem_max_y = min(ul[1], lr[1]), max(ul[1], lr[1])
         info["extent"] = (dem_min_x, dem_min_y, dem_max_x, dem_max_y)
         covers = (
-            dem_min_x <= min_x_req
-            and dem_max_x >= max_x_req
-            and dem_min_y <= min_y_req
-            and dem_max_y >= max_y_req
+            dem_min_x <= req_min_x
+            and dem_max_x >= req_max_x
+            and dem_min_y <= req_min_y
+            and dem_max_y >= req_max_y
         )
         info["covers_project"] = covers
         if not covers:
             errors.append(
-                f"DEM extent ({dem_min_x:.1f}, {dem_min_y:.1f}) to ({dem_max_x:.1f}, {dem_max_y:.1f}) "
-                f"does not cover required area ({min_x_req:.1f}, {min_y_req:.1f}) to ({max_x_req:.1f}, {max_y_req:.1f})."
+                f"DEM extent ({dem_min_x:.4f}, {dem_min_y:.4f}) to ({dem_max_x:.4f}, {dem_max_y:.4f}) "
+                f"does not cover required area ({req_min_x:.4f}, {req_min_y:.4f}) to ({req_max_x:.4f}, {req_max_y:.4f})."
             )
     gt = meta.get("geoTransform")
     if gt and len(gt) >= 6:
@@ -480,17 +556,24 @@ def detect_base_elev_conflicts(
     user_base_elevs: Dict[str, float],
     tolerance_m: float = 0.5,
 ) -> List[Dict[str, Any]]:
-    """Compare AERMAP-extracted source base elevations against user-typed values."""
+    """Compare AERMAP-extracted source base elevations against user-typed values.
+
+    Matches bent-road segments (e.g. ``RD_1``, ``RD_2``) back to their parent road
+    via ``src._parent_source_id`` so typed road elevations are never silently dropped.
+    """
     conflicts: List[Dict[str, Any]] = []
     for src in project.sources.sources:
         sid = src.source_id.strip()
-        if sid not in user_base_elevs:
+        parent_sid = str(getattr(src, "_parent_source_id", "") or sid).strip()
+        lookup_key = sid if sid in user_base_elevs else (parent_sid if parent_sid in user_base_elevs else None)
+        if lookup_key is None:
             continue
-        user_val = float(user_base_elevs[sid])
+        user_val = float(user_base_elevs[lookup_key])
         aermap_val = float(getattr(src, "base_elevation", 0.0))
         if abs(user_val - aermap_val) > tolerance_m:
             conflicts.append({
                 "source_id": sid,
+                "parent_source_id": parent_sid,
                 "user_base_elev": user_val,
                 "aermap_base_elev": aermap_val,
                 "diff_m": round(aermap_val - user_val, 2),
@@ -503,17 +586,22 @@ def apply_base_elev_choices(
     conflicts: List[Dict[str, Any]],
     choices: Union[str, Dict[str, str]],
 ) -> None:
-    """Apply 'user' or 'aermap' base elevation choice for each conflicting source."""
+    """Apply 'user' or 'aermap' base elevation choice for each conflicting source/segment."""
     conflict_map = {c["source_id"]: c for c in conflicts}
     for src in project.sources.sources:
         sid = src.source_id.strip()
         if sid not in conflict_map:
             continue
-        choice = choices if isinstance(choices, str) else choices.get(sid, "aermap")
-        if str(choice).strip().lower() == "user":
-            src.base_elevation = float(conflict_map[sid]["user_base_elev"])
+        entry = conflict_map[sid]
+        parent_sid = entry.get("parent_source_id", sid)
+        if isinstance(choices, str):
+            choice = choices
         else:
-            src.base_elevation = float(conflict_map[sid]["aermap_base_elev"])
+            choice = choices.get(sid, choices.get(parent_sid, "aermap"))
+        if str(choice).strip().lower() == "user":
+            src.base_elevation = float(entry["user_base_elev"])
+        else:
+            src.base_elevation = float(entry["aermap_base_elev"])
 
 
 def run_aermap_for_project(
@@ -526,6 +614,7 @@ def run_aermap_for_project(
     margin_m: float = 0.0,
     nad_grids_dir: Optional[str] = None,
     timeout: int = 3600,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Prepare DEM copy, validate it, run AERMAP with relative paths, and update ``project``.
 
@@ -548,7 +637,7 @@ def run_aermap_for_project(
     # 3. Validate DEM coverage, voids, and vertical units
     project_bounds = _project_bounds_from_aermod(project)
     dem_info = inspect_and_validate_dem(
-        prepared_dem, project_bounds, margin_m=margin_m, expected_datum=datum,
+        prepared_dem, project_bounds, margin_m=margin_m, expected_datum=datum, project_crs=crs_name,
     )
     warnings.extend(dem_info.get("warnings", []))
     if dem_info.get("errors"):
@@ -576,31 +665,97 @@ def run_aermap_for_project(
     aermap_inp = work_dir / "aermap.inp"
     aermap_proj.write(str(aermap_inp))
 
-    # 5. Execute AERMAP via pyaermod.terrain.AERMAPRunner (pipe-safe, checks .out banner)
-    runner = AERMAPRunner(executable_path=aermap_exe)
-    result = runner.run(str(aermap_inp), working_dir=str(work_dir), timeout=timeout)
+    # 5. Execute AERMAP with live cancellation (pipe-safe) & pyaermod verdict parser
+    out_file = work_dir / f"{aermap_inp.stem}.out"
+    out_file.unlink(missing_ok=True)
+    stdout_path = work_dir / f"{aermap_inp.name}.subproc.stdout"
+    stderr_path = work_dir / f"{aermap_inp.name}.subproc.stderr"
+    outcome = run_cancellable_process(
+        [str(Path(aermap_exe).resolve()), aermap_inp.name],
+        cwd=work_dir,
+        stdout_path=stdout_path,
+        stderr_path=stderr_path,
+        group="aermap",
+        timeout=float(timeout),
+        cancel_event=cancel_event,
+    )
 
-    aermap_summary = {
-        "success": result.success,
-        "return_code": result.return_code,
-        "finished_successfully": result.finished_successfully,
-        "fatal_count": result.fatal_count,
-        "warning_count": result.warning_count,
-        "runtime_seconds": result.runtime_seconds,
-        "error_message": result.error_message,
-    }
-
-    if not result.success:
-        if result.fatal_errors:
-            errors.extend(result.fatal_errors)
-        elif result.error_message:
-            errors.append(result.error_message)
-        else:
-            errors.append(f"AERMAP failed (exit={result.return_code}, fatal={result.fatal_count}).")
+    if outcome.cancelled:
+        errors.append("AERMAP execution was cancelled by user.")
         return {
             "ok": False,
+            "cancelled": True,
             "aermap_inp": str(aermap_inp),
-            "aermap_out": str(work_dir / "aermap.out"),
+            "aermap_out": str(out_file),
+            "dem_prepared": str(prepared_dem),
+            "dem_info": dem_info,
+            "utm_zone": utm_zone,
+            "datum": datum,
+            "base_elev_conflicts": [],
+            "aermap_result": {
+                "success": False,
+                "cancelled": True,
+                "return_code": outcome.return_code,
+                "finished_successfully": False,
+                "fatal_count": 0,
+                "warning_count": 0,
+                "runtime_seconds": outcome.runtime_seconds,
+                "error_message": "Cancelled by user",
+            },
+            "warnings": warnings,
+            "errors": errors,
+        }
+
+    verdict = None
+    read_error = None
+    if outcome.launch_error:
+        read_error = outcome.launch_error
+    elif outcome.timed_out:
+        read_error = f"Execution timed out after {timeout} seconds"
+    elif out_file.exists():
+        try:
+            verdict = _read_aermap_verdict(out_file)
+        except OSError as exc:
+            read_error = f"could not read {out_file}: {exc}"
+
+    success = (
+        not outcome.launch_error
+        and not outcome.timed_out
+        and outcome.return_code == 0
+        and verdict is not None
+        and verdict.finished_successfully
+        and not verdict.fatal_count
+        and not verdict.fatal_errors
+    )
+    err_msg = None
+    if not success:
+        err_msg = read_error if (outcome.launch_error or outcome.timed_out) else AERMAPRunner._failure_reason(
+            outcome.return_code, out_file, verdict, read_error
+        )
+
+    aermap_summary = {
+        "success": success,
+        "cancelled": False,
+        "return_code": outcome.return_code,
+        "finished_successfully": bool(verdict and verdict.finished_successfully),
+        "fatal_count": int(verdict.fatal_count or 0) if verdict else 0,
+        "warning_count": int(verdict.warning_count or 0) if verdict else 0,
+        "runtime_seconds": outcome.runtime_seconds,
+        "error_message": err_msg,
+    }
+
+    if not success:
+        if verdict and verdict.fatal_errors:
+            errors.extend(verdict.fatal_errors)
+        elif err_msg:
+            errors.append(err_msg)
+        else:
+            errors.append(f"AERMAP failed (exit={outcome.return_code}, fatal={aermap_summary['fatal_count']}).")
+        return {
+            "ok": False,
+            "cancelled": False,
+            "aermap_inp": str(aermap_inp),
+            "aermap_out": str(out_file),
             "dem_prepared": str(prepared_dem),
             "dem_info": dem_info,
             "utm_zone": utm_zone,

@@ -103,13 +103,21 @@ from .source_layers import create_or_activate_source_layer, export_qgis_layers_t
 
 
 class AermetExecutionThread(QThread):
-    """Background worker thread running EPA AERMET via pyaermod.aermet_runner."""
+    """Background worker thread running EPA AERMET with live cancellation."""
     finished_signal = pyqtSignal(dict)
     error_signal = pyqtSignal(str)
 
     def __init__(self, aermet_kwargs: Dict[str, Any]):
         super().__init__()
+        import threading
         self.aermet_kwargs = dict(aermet_kwargs)
+        self.cancel_event = threading.Event()
+        self.aermet_kwargs["cancel_event"] = self.cancel_event
+
+    def cancel(self):
+        from .core.process_control import cancel_process_group
+        self.cancel_event.set()
+        cancel_process_group("aermet")
 
     def run(self):
         try:
@@ -120,7 +128,7 @@ class AermetExecutionThread(QThread):
 
 
 class AermodExecutionThread(QThread):
-    """Background worker thread running AERMOD via pyaermod.runner.AERMODRunner."""
+    """Background worker thread running AERMAP + AERMOD with live cancellation."""
     finished_signal = pyqtSignal(dict)
     error_signal = pyqtSignal(str)
 
@@ -139,8 +147,10 @@ class AermodExecutionThread(QThread):
             run_handle.cancel()
 
     def cancel(self):
-        """Signal cancellation and stop the active pyaermod AERMODRun cleanly."""
+        """Signal cancellation and stop active AERMAP and AERMOD processes cleanly."""
+        from .core.process_control import cancel_process_group
         self.cancel_event.set()
+        cancel_process_group("aermap")
         run_handle = self._active_run
         if run_handle is not None:
             run_handle.cancel()
@@ -387,10 +397,16 @@ class AermodDockWidget(QDockWidget):
         frb.addRow("Output Folder:", self.fw_met_out)
         lb.addWidget(grp_run_b)
 
+        h_met_btns = QHBoxLayout()
         self.btn_gen_met = QPushButton("Run EPA AERMET (Stage 1 + METPREP)")
         self.btn_gen_met.setStyleSheet("font-weight: bold; padding: 6px; background-color: #2e7d32; color: white;")
         self.btn_gen_met.clicked.connect(self._on_run_aermet_clicked)
-        lb.addWidget(self.btn_gen_met)
+        h_met_btns.addWidget(self.btn_gen_met)
+        self.btn_cancel_met = QPushButton("Cancel")
+        self.btn_cancel_met.setEnabled(False)
+        self.btn_cancel_met.clicked.connect(self._on_cancel_aermet_clicked)
+        h_met_btns.addWidget(self.btn_cancel_met)
+        lb.addLayout(h_met_btns)
         self.met_stack.addWidget(page_b)
 
         # --- Route C: EPA MMIF files ---
@@ -461,8 +477,13 @@ class AermodDockWidget(QDockWidget):
             st = res["stats"]
             self.txt_met_log.append(
                 f"Calm hours: {st['calm_hours']}/{st['total_hours']} ({st['calm_pct']:.2f}%) | "
-                f"Missing WS: {st['missing_ws_hours']} ({st['missing_ws_pct']:.2f}%) | "
-                f"Missing Temp: {st['missing_temp_hours']} ({st['missing_temp_pct']:.2f}%)"
+                f"Missing/unusable (any): {st.get('missing_any_hours', 0)} ({st.get('missing_any_pct', 0.0):.2f}%)"
+            )
+            self.txt_met_log.append(
+                f"  Breakdown: ws={st.get('missing_ws_pct', 0.0):.2f}%, wd={st.get('missing_wd_pct', 0.0):.2f}%, "
+                f"temp={st.get('missing_temp_pct', 0.0):.2f}%, H={st.get('missing_h_pct', 0.0):.2f}%, "
+                f"u*={st.get('missing_ustar_pct', 0.0):.2f}%, L={st.get('missing_l_pct', 0.0):.2f}%, "
+                f"ccvr={st.get('missing_ccvr_pct', 0.0):.2f}%"
             )
         if res.get("onsite_qa_report"):
             self.txt_met_log.append("\n" + res["onsite_qa_report"])
@@ -592,6 +613,7 @@ class AermodDockWidget(QDockWidget):
 
         self.btn_gen_met.setEnabled(False)
         self.btn_gen_met.setText("Running AERMET...")
+        self.btn_cancel_met.setEnabled(True)
         self.txt_met_log.clear()
         self.txt_met_log.append("Starting EPA AERMET (Stage 1 + METPREP) in background worker...")
 
@@ -606,9 +628,22 @@ class AermodDockWidget(QDockWidget):
             res = run_aermet_workflow(**kwargs)
             self._handle_aermet_result(res)
 
+    def _on_cancel_aermet_clicked(self):
+        if self._aermet_worker:
+            self.txt_met_log.append("\nCancelling AERMET...")
+            self.btn_cancel_met.setEnabled(False)
+            self.btn_gen_met.setText("Cancelling...")
+            try:
+                self._aermet_worker.cancel()
+            except Exception:
+                pass
+            self.txt_met_log.append("Cancel requested; Run stays disabled until AERMET exits.")
+
     def _handle_aermet_result(self, res: Dict[str, Any]):
         self.btn_gen_met.setEnabled(True)
         self.btn_gen_met.setText("Run EPA AERMET (Stage 1 + METPREP)")
+        self.btn_cancel_met.setEnabled(False)
+        self._aermet_worker = None
         self._show_met_inspection(res)
         if res.get("ok"):
             self.fw_sfc.setFilePath(res["sfc_path"])
@@ -1033,7 +1068,8 @@ class AermodDockWidget(QDockWidget):
         self.btn_run.setEnabled(False)
         self.btn_run.setText("Running AERMOD...")
         self.btn_cancel.setEnabled(True)
-        self.txt_run_log.append(f"Terrain Mode: {terrain_mode} | DFAULT: enabled")
+        dfault_label = "disabled (required for FLAT)" if terrain_mode in ("FLAT", "FLATSRCS") else "enabled"
+        self.txt_run_log.append(f"Terrain Mode: {terrain_mode} | DFAULT: {dfault_label}")
         self.txt_run_log.append("Executing pipeline in background worker...\n")
 
         if HAS_GUI and hasattr(QThread, "start"):
@@ -1052,22 +1088,24 @@ class AermodDockWidget(QDockWidget):
 
     def _on_cancel_clicked(self):
         if self._worker:
-            self.txt_run_log.append("\nCanceling AERMOD run via pyaermod AERMODRun.cancel()...")
+            self.txt_run_log.append("\nCancelling active AERMAP/AERMOD run...")
+            self.btn_cancel.setEnabled(False)
+            self.btn_run.setText("Cancelling...")
             try:
                 self._worker.cancel()
             except Exception:
                 pass
-            self.btn_run.setEnabled(True)
-            self.btn_run.setText("Run AERMOD")
-            self.btn_cancel.setEnabled(False)
-            self.txt_run_log.append("Cancel requested; waiting for process exit.")
+            self.txt_run_log.append("Cancel requested; Run stays disabled until the process exits.")
 
     def closeEvent(self, event):
-        if self._worker:
-            try:
-                self._worker.cancel()
-            except Exception:
-                pass
+        from .core.process_control import cancel_all_processes
+        for worker in (self._worker, self._aermet_worker):
+            if worker:
+                try:
+                    worker.cancel()
+                except Exception:
+                    pass
+        cancel_all_processes()
         super().closeEvent(event)
 
     def _handle_pipeline_error(self, err_msg: str):
@@ -1122,7 +1160,9 @@ class AermodDockWidget(QDockWidget):
 
     def _prompt_base_elev_conflicts(self, conflicts: List[Dict[str, Any]]) -> bool:
         lines = "\n".join(
-            f"  - {c['source_id']}: typed={c['user_base_elev']:.2f} m, "
+            f"  - {c.get('parent_source_id', c['source_id'])}"
+            + (f" (segment {c['source_id']})" if c.get('parent_source_id', c['source_id']) != c['source_id'] else "")
+            + f": typed={c['user_base_elev']:.2f} m, "
             f"AERMAP={c['aermap_base_elev']:.2f} m (diff={c['diff_m']:+.2f} m)"
             for c in conflicts
         )

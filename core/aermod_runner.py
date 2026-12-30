@@ -54,7 +54,13 @@ from pyaermod.runner import (
     stop_active_runs,
 )
 
-from .schema import get_effective_emission_rate, validate_attributes
+from .schema import (
+    get_effective_emission_rate,
+    get_pollutant_field_name,
+    has_any_pollutant_specific_rate,
+    is_blank_or_null,
+    validate_attributes,
+)
 from .terrain_prep import (
     apply_base_elev_choices,
     check_non_rectangular_openpits,
@@ -319,6 +325,16 @@ def _normalize_sources(
         for g in groups:
             group_mapping.setdefault(g, []).append(source_id)
 
+    def _append_source(src_obj: Any, parent_sid: str, attrs: Dict[str, Any]):
+        src_obj._parent_source_id = str(parent_sid).strip()
+        pol_field = get_pollutant_field_name(pollutant)
+        pol_blank = (pol_field is not None) and is_blank_or_null(attrs.get(pol_field))
+        any_specific = has_any_pollutant_specific_rate(attrs)
+        gen_present = not is_blank_or_null(attrs.get("emis_rate"))
+        src_obj._missing_pollutant_field = pol_field if (pol_blank and any_specific) else None
+        src_obj._used_general_rate_fallback = bool(pol_blank and not any_specific and gen_present and pol_field is not None)
+        pyaermod_sources.append(src_obj)
+
     # Case 1: Standard GeoJSON FeatureCollection
     if isinstance(sources_data, dict) and sources_data.get("type") == "FeatureCollection":
         features = sources_data.get("features", [])
@@ -366,7 +382,7 @@ def _normalize_sources(
                 src_obj._raw_temp_k = attrs.get("temp_k")
                 src_obj._raw_exit_vel = attrs.get("exit_vel")
                 src_obj._raw_diam_m = attrs.get("diam_m")
-                pyaermod_sources.append(src_obj)
+                _append_source(src_obj, sid, attrs)
 
             elif stype == "LINE" and coords:
                 raw_pts = [(float(p[0]), float(p[1])) for p in (coords if gtype == "LineString" else coords[0])]
@@ -389,7 +405,7 @@ def _normalize_sources(
                     )
                     src_obj._effective_rate = total_rate
                     src_obj._geom_error = "Line has fewer than 2 distinct vertices (zero length or all duplicate vertices)."
-                    pyaermod_sources.append(src_obj)
+                    _append_source(src_obj, sid, attrs)
                     continue
 
                 for px, py in pts:
@@ -420,7 +436,7 @@ def _normalize_sources(
                         emission_rate=line_rate,  # g/(s·m²)
                     )
                     src_obj._effective_rate = total_rate
-                    pyaermod_sources.append(src_obj)
+                    _append_source(src_obj, sid, attrs)
                 else:
                     # Write one LINE source per segment with proportional emission rate
                     for i in range(len(pts) - 1):
@@ -441,7 +457,7 @@ def _normalize_sources(
                             emission_rate=line_rate,
                         )
                         src_obj._effective_rate = seg_eff_rate
-                        pyaermod_sources.append(src_obj)
+                        _append_source(src_obj, sid, attrs)
 
             elif stype == "AREAPOLY" and gtype == "Polygon" and coords:
                 _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
@@ -467,7 +483,7 @@ def _normalize_sources(
                     emission_rate=area_rate,  # g/(s·m²)
                 )
                 src_obj._effective_rate = total_rate
-                pyaermod_sources.append(src_obj)
+                _append_source(src_obj, sid, attrs)
 
             elif stype == "OPENPIT":
                 _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
@@ -508,7 +524,7 @@ def _normalize_sources(
                     angle=0.0,
                 )
                 src_obj._effective_rate = total_rate
-                pyaermod_sources.append(src_obj)
+                _append_source(src_obj, sid, attrs)
 
     # Case 2: Standard dictionary keyed by source types
     elif isinstance(sources_data, dict):
@@ -545,7 +561,7 @@ def _normalize_sources(
                     src_obj._raw_temp_k = attrs.get("temp_k")
                     src_obj._raw_exit_vel = attrs.get("exit_vel")
                     src_obj._raw_diam_m = attrs.get("diam_m")
-                    pyaermod_sources.append(src_obj)
+                    _append_source(src_obj, sid, attrs)
 
                 elif stype == "LINE":
                     raw_pts = []
@@ -579,7 +595,7 @@ def _normalize_sources(
                         )
                         src_obj._effective_rate = total_rate
                         src_obj._geom_error = "Line has fewer than 2 distinct vertices (zero length or all duplicate vertices)."
-                        pyaermod_sources.append(src_obj)
+                        _append_source(src_obj, sid, attrs)
                         continue
 
                     for px, py in pts:
@@ -608,7 +624,7 @@ def _normalize_sources(
                             emission_rate=line_rate,  # g/(s·m²)
                         )
                         src_obj._effective_rate = total_rate
-                        pyaermod_sources.append(src_obj)
+                        _append_source(src_obj, sid, attrs)
                     else:
                         # Write one LINE source per segment with proportional emission rate
                         for i in range(len(pts) - 1):
@@ -629,7 +645,7 @@ def _normalize_sources(
                                 emission_rate=line_rate,
                             )
                             src_obj._effective_rate = seg_eff
-                            pyaermod_sources.append(src_obj)
+                            _append_source(src_obj, sid, attrs)
 
                 elif stype == "AREAPOLY":
                     _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
@@ -665,7 +681,7 @@ def _normalize_sources(
                         emission_rate=area_rate,  # g/(s·m²)
                     )
                     src_obj._effective_rate = total_rate
-                    pyaermod_sources.append(src_obj)
+                    _append_source(src_obj, sid, attrs)
 
                 elif stype == "OPENPIT":
                     _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
@@ -713,7 +729,7 @@ def _normalize_sources(
                         angle=0.0,
                     )
                     src_obj._effective_rate = total_rate
-                    pyaermod_sources.append(src_obj)
+                    _append_source(src_obj, sid, attrs)
 
     if not pyaermod_sources:
         return [], (0.0, 0.0, 100.0, 100.0), {}
@@ -847,10 +863,29 @@ def validate_aermod_pre_run(
             errors.append(f"Source '{sid}': Source ID contains invalid characters. Only letters, numbers, hyphens, and underscores are allowed.")
 
         eff_rate = getattr(src, "_effective_rate", None)
+        miss_field = getattr(src, "_missing_pollutant_field", None)
+        used_fallback = bool(getattr(src, "_used_general_rate_fallback", False))
         if eff_rate is None:
-            errors.append(f"Source '{sid}': Emission rate is missing/blank for pollutant '{pollutant}'. Please specify an emission rate.")
+            if miss_field:
+                parent_sid = getattr(src, "_parent_source_id", sid)
+                errors.append(
+                    f"Source '{parent_sid}' (segment '{sid}'): Pollutant-specific column '{miss_field}' is blank for '{pollutant}', "
+                    f"while another pollutant-specific rate is populated. Refusing to substitute general 'emis_rate'. "
+                    f"Enter '{miss_field}' explicitly (use 0 if zero)."
+                )
+            else:
+                errors.append(f"Source '{sid}': Emission rate is missing/blank for pollutant '{pollutant}'. Please specify an emission rate.")
         elif eff_rate < 0:
             errors.append(f"Source '{sid}': Emission rate cannot be negative ({eff_rate} g/s) for pollutant '{pollutant}'.")
+        elif used_fallback:
+            pol_col = get_pollutant_field_name(pollutant) or "pollutant-specific rate"
+            parent_sid = getattr(src, "_parent_source_id", sid)
+            msg = (
+                f"Source '{parent_sid}': '{pol_col}' is blank; using general 'emis_rate' ({eff_rate} g/s) for '{pollutant}'. "
+                f"Fill '{pol_col}' explicitly for multi-pollutant runs."
+            )
+            if msg not in warnings:
+                warnings.append(msg)
 
         geom_err = getattr(src, "_geom_error", None)
         if geom_err:
@@ -994,12 +1029,16 @@ def build_aermod_project(
     if terrain_clean not in ("ELEVATED", "FLAT", "FLATSRCS"):
         raise ValueError(f"Unsupported terrain_type {terrain_type!r}; choose 'ELEVATED' or 'FLAT'.")
 
+    # AERMOD drops FLAT under DFAULT (W206) and runs in elevated terrain.
+    # Disable DFAULT automatically when FLAT/FLATSRCS is explicitly requested.
+    effective_dfault = bool(regulatory_default) and terrain_clean == "ELEVATED"
+
     cp = ControlPathway(
         title_one=title,
         pollutant_id=pollutant_clean,
         averaging_periods=[avg_str],
         terrain_type=terrain_clean,
-        regulatory_default=regulatory_default,
+        regulatory_default=effective_dfault,
     )
 
     # 2. Source Pathway (with SRCGROUP definitions)
@@ -1327,12 +1366,20 @@ def run_aermod_pipeline(
     base_out.mkdir(parents=True, exist_ok=True)
     terrain_clean = str(terrain_type).strip().upper()
     non_default_options: List[str] = []
-    if not regulatory_default:
-        non_default_options.append("DFAULT disabled (non-default options)")
-    if terrain_clean == "FLAT":
-        non_default_options.append("Terrain: FLAT (explicitly selected by user)")
-
     warnings: List[str] = []
+    effective_dfault = bool(regulatory_default)
+    if terrain_clean in ("FLAT", "FLATSRCS"):
+        non_default_options.append(f"Terrain: {terrain_clean} (explicitly selected by user)")
+        if effective_dfault:
+            effective_dfault = False
+            warnings.append(
+                f"DFAULT disabled automatically for {terrain_clean} terrain: "
+                "AERMOD ignores FLAT under DFAULT (warning W206) and runs in elevated terrain."
+            )
+            non_default_options.append("DFAULT disabled (required for FLAT terrain)")
+    elif not effective_dfault:
+        non_default_options.append("DFAULT disabled (non-default options)")
+    regulatory_default = effective_dfault
     errors: List[str] = []
 
     if str(pollutant).strip().upper() == "NOX":
@@ -1555,6 +1602,7 @@ def run_aermod_pipeline(
                 margin_m=dem_margin_m,
                 nad_grids_dir=nad_grids_dir,
                 timeout=int(timeout_seconds),
+                cancel_event=cancel_event,
             )
         except Exception as exc:
             errors.append(f"AERMAP preprocessing failed: {exc}")
@@ -1569,6 +1617,7 @@ def run_aermod_pipeline(
             errors.extend(aermap_res.get("errors", []))
             return _finalize(_base_result(
                 run_dir, warnings, errors, terrain_clean, regulatory_default, non_default_options,
+                cancelled=bool(aermap_res.get("cancelled", False)),
                 dem_info=dem_info,
                 aermap_result=aermap_summary,
                 aermap_inp=aermap_res.get("aermap_inp"),

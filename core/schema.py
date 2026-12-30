@@ -119,19 +119,31 @@ def get_schema_field_names(source_type: str) -> List[str]:
     return [f.name for f in get_schema_fields(source_type)]
 
 
-def get_effective_emission_rate(attrs: Dict[str, Any], pollutant: str = "PM10") -> Optional[float]:
-    """Return the pollutant-specific emission rate in g/s, falling back to emis_rate.
+POLLUTANT_RATE_FIELDS = ("emis_pm10", "emis_pm25", "emis_so2", "emis_nox")
 
-    If neither a pollutant-specific rate nor a general emis_rate is defined, returns None.
-    Negative rates are returned directly so they can be explicitly caught by model validation.
 
-    Args:
-        attrs: Dictionary of validated attributes.
-        pollutant: Name of the pollutant (e.g. 'PM10', 'PM2.5', 'SO2', 'NOx').
+def get_pollutant_field_name(pollutant: str) -> Optional[str]:
+    """Return the fixed-schema pollutant-specific emission column name for a pollutant."""
+    pol_clean = str(pollutant).strip().upper().replace(".", "")
+    if pol_clean == "PM10":
+        return "emis_pm10"
+    if pol_clean == "PM25":
+        return "emis_pm25"
+    if pol_clean == "SO2":
+        return "emis_so2"
+    if pol_clean in ("NOX", "NO2"):
+        return "emis_nox"
+    return None
 
-    Returns:
-        Emission rate in g/s (float), or None if unspecified/blank.
-    """
+
+def has_any_pollutant_specific_rate(attrs: Dict[str, Any]) -> bool:
+    """Return True if any pollutant-specific emission field is non-blank."""
+    for field_name in POLLUTANT_RATE_FIELDS:
+        if field_name in attrs and not is_blank_or_null(attrs.get(field_name)):
+            return True
+    return False
+
+
 def is_blank_or_null(val: Any) -> bool:
     """Check if a value represents a blank, None, NaN, QGIS NULL, or unset QVariant.
 
@@ -158,27 +170,18 @@ def is_blank_or_null(val: Any) -> bool:
     return False
 
 
-def get_effective_emission_rate(attrs: Dict[str, Any], pollutant: str) -> Optional[float]:
-    """Retrieve pollutant-specific emission rate from source attributes, falling back to general emis_rate.
+def get_effective_emission_rate(attrs: Dict[str, Any], pollutant: str = "PM10") -> Optional[float]:
+    """Retrieve the emission rate in g/s for ``pollutant`` without silently mixing pollutants.
 
-    Args:
-        attrs: Dictionary of source attributes.
-        pollutant: Name of the pollutant (e.g. 'PM10', 'PM2.5', 'SO2', 'NOx').
-
-    Returns:
-        Emission rate in g/s (float), or None if unspecified/blank.
+    - If the pollutant-specific field (e.g. ``emis_pm25``) is non-blank, return it
+      (including negative values so validation flags them).
+    - If ANY pollutant-specific field (``emis_pm10``, ``emis_pm25``, ``emis_so2``,
+      ``emis_nox``) is non-blank while the requested pollutant's field is blank,
+      return ``None`` so the caller stops instead of silently substituting ``emis_rate``.
+    - Only when ALL pollutant-specific fields are blank is the general ``emis_rate``
+      returned as a fallback (callers should emit a warning).
     """
-    pol_clean = str(pollutant).strip().upper().replace(".", "")
-    pol_field = None
-
-    if pol_clean == "PM10":
-        pol_field = "emis_pm10"
-    elif pol_clean in ("PM25", "PM2.5"):
-        pol_field = "emis_pm25"
-    elif pol_clean == "SO2":
-        pol_field = "emis_so2"
-    elif pol_clean in ("NOX", "NO2"):
-        pol_field = "emis_nox"
+    pol_field = get_pollutant_field_name(pollutant)
 
     if pol_field is not None and pol_field in attrs:
         raw = attrs.get(pol_field)
@@ -187,6 +190,9 @@ def get_effective_emission_rate(attrs: Dict[str, Any], pollutant: str) -> Option
                 return float(raw)
             except (ValueError, TypeError):
                 pass
+
+    if pol_field is not None and has_any_pollutant_specific_rate(attrs):
+        return None
 
     raw_gen = attrs.get("emis_rate")
     if not is_blank_or_null(raw_gen):

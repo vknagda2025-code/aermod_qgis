@@ -60,8 +60,10 @@ class AermodQgisPlugin:
     def unload(self):
         """Remove plugin actions and dock widget on plugin unload."""
         from pyaermod.runner import stop_active_runs
+        from .core.process_control import cancel_all_processes
 
         stop_active_runs()
+        cancel_all_processes()
 
         if not HAS_GUI:
             return
@@ -73,11 +75,13 @@ class AermodQgisPlugin:
             self.action = None
 
         if self.dockwidget:
-            if hasattr(self.dockwidget, "_worker") and self.dockwidget._worker:
-                try:
-                    self.dockwidget._worker.cancel()
-                except Exception:
-                    pass
+            for attr in ("_worker", "_aermet_worker"):
+                worker = getattr(self.dockwidget, attr, None)
+                if worker:
+                    try:
+                        worker.cancel()
+                    except Exception:
+                        pass
             self.iface.removeDockWidget(self.dockwidget)
             self.dockwidget.deleteLater()
             self.dockwidget = None

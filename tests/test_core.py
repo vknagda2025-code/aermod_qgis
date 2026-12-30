@@ -609,9 +609,14 @@ def test_pollutant_specific_emission_rates():
     assert get_effective_emission_rate(attrs, "SO2") == -1.0  # Preserves negative
     assert get_effective_emission_rate(attrs, "NOX") == 8.0
 
-    # Fallback to general emis_rate only when pollutant rate is missing/None
-    attrs_fallback = {"emis_rate": 10.0, "emis_pm10": 2.5}
-    assert get_effective_emission_rate(attrs_fallback, "SO2") == 10.0
+    # Do NOT fall back to general emis_rate when ANY pollutant-specific rate is populated!
+    attrs_mixed = {"emis_rate": 10.0, "emis_pm10": 2.5}
+    assert get_effective_emission_rate(attrs_mixed, "SO2") is None
+    assert get_effective_emission_rate(attrs_mixed, "PM2.5") is None
+
+    # Fallback to general emis_rate only when ALL pollutant-specific columns are blank
+    attrs_gen_only = {"emis_rate": 10.0}
+    assert get_effective_emission_rate(attrs_gen_only, "SO2") == 10.0
 
     # Returns None when neither pollutant rate nor general emis_rate is defined
     attrs_none = {"emis_pm10": 2.5}
@@ -821,7 +826,7 @@ def test_blank_and_negative_emission_rates_fail_pre_run(tmp_path: Path):
         pollutant="SO2",
     )
     assert is_valid_so2 is False
-    assert any("missing/blank" in e.lower() and "so2" in e.lower() for e in errs_so2)
+    assert any("blank" in e.lower() and "so2" in e.lower() for e in errs_so2)
 
     # 2. Source with negative pollutant rate (-5.0 g/s)
     src_negative = {
@@ -1863,7 +1868,7 @@ def test_aermap_project_uses_relative_dem_and_no_buffer(tmp_path: Path, monkeypa
         Path(dst).write_text("SYNTHETIC UNCOMPRESSED DEM")
         return Path(dst)
 
-    def fake_inspect(dem_p, bounds, margin_m=0.0, expected_datum=None):
+    def fake_inspect(dem_p, bounds, margin_m=0.0, expected_datum=None, project_crs=None):
         return {
             "path": str(dem_p), "extent": (490000.0, 2290000.0, 510000.0, 2310000.0),
             "resolution": (30.0, 30.0), "datum": "WGS84", "vertical_unit": "metre",
@@ -2264,6 +2269,8 @@ else:
 
     ua = tmp_path / "ua.fsl"
     ua.write_text("SYNTHETIC FSL\n", encoding="ascii")
+    sf = tmp_path / "sf.ish"
+    sf.write_text("SYNTHETIC ISHD\n", encoding="ascii")
     os_xl = tmp_path / "onsite.xlsx"
     pd.DataFrame({
         "datetime": ["2025-01-01 01:00", "2025-01-01 02:00"],
@@ -2284,6 +2291,13 @@ else:
         upper_air_lon=79.08,
         upper_air_elevation_m=310.0,
         gmt_to_lst_adj=-5,
+        surface_file=sf,
+        surface_format="ISHD",
+        surface_station_id="42867",
+        surface_lat=21.15,
+        surface_lon=79.08,
+        surface_elevation_m=310.0,
+        surface_anemometer_height_m=10.0,
         onsite_excel_path=os_xl,
         onsite_station_id="SITE01",
         onsite_lat=21.15,
@@ -2359,6 +2373,8 @@ else:
 
     ua = tmp_path / "ua.fsl"
     ua.write_text("SYNTHETIC FSL\n", encoding="ascii")
+    sf = tmp_path / "sf.ish"
+    sf.write_text("SYNTHETIC ISHD\n", encoding="ascii")
     os_xl = tmp_path / "onsite.xlsx"
     pd.DataFrame({
         "datetime": ["2025-01-01 01:00"],
@@ -2379,6 +2395,13 @@ else:
         upper_air_lon=79.08,
         upper_air_elevation_m=310.0,
         gmt_to_lst_adj=-6,
+        surface_file=sf,
+        surface_format="ISHD",
+        surface_station_id="42867",
+        surface_lat=21.15,
+        surface_lon=79.08,
+        surface_elevation_m=310.0,
+        surface_anemometer_height_m=10.0,
         onsite_excel_path=os_xl,
         onsite_station_id="SITE01",
         onsite_lat=21.15,
@@ -2532,3 +2555,323 @@ def test_aermod_pipeline_writes_run_record_and_flags_mismatch(tmp_path: Path):
     assert data["epa_binaries"]["aermod"]["version"] == "26135"
     assert data["epa_binaries"]["aermet"]["version"] == "24142"
     assert any("mismatch" in w.lower() for w in data["warnings"])
+
+
+# =============================================================================
+# Regression Tests for Reviewer Findings (8 Bug Fixes)
+# =============================================================================
+
+
+def test_blank_pollutant_rate_not_filled_from_emis_rate_when_mixed(tmp_path: Path):
+    """Bug 1: PM10=3, blank PM2.5, emis_rate=7 must FAIL for PM2.5 (never run at 7 g/s!)."""
+    sfc = _write_synthetic_sfc(tmp_path / "site.sfc", 2024)
+    pfl = tmp_path / "site.pfl"
+    pfl.write_text("24  1  1  1  10.0  1  180.0  3.0  293.0  99.0  99.0\n", encoding="ascii")
+
+    sources = {
+        "crs": "EPSG:32644",
+        "LINE": [{
+            "source_id": "RD",
+            "x_start": 500000.0, "y_start": 2300000.0,
+            "x_end": 500500.0, "y_end": 2300000.0,
+            "emis_rate": 7.0,
+            "emis_pm10": 3.0,
+            "emis_pm25": None,
+            "emis_so2": None,
+            "emis_nox": None,
+            "width_m": 10.0,
+            "release_h": 1.0,
+        }],
+    }
+    ok_pm10, errs_pm10, _ = validate_aermod_pre_run(sources, sfc, pfl, pollutant="PM10")
+    assert ok_pm10 is True, errs_pm10
+
+    for pol, col in (("PM2.5", "emis_pm25"), ("SO2", "emis_so2"), ("NOx", "emis_nox")):
+        ok_p, errs_p, _ = validate_aermod_pre_run(sources, sfc, pfl, pollutant=pol)
+        assert ok_p is False, f"{pol} should have been blocked when {col} is blank"
+        assert any(col in e for e in errs_p), errs_p
+
+    # General emis_rate alone still works, but MUST emit a warning
+    gen_only = {
+        "crs": "EPSG:32644",
+        "LINE": [{
+            "source_id": "RD_GEN",
+            "x_start": 500000.0, "y_start": 2300000.0,
+            "x_end": 500500.0, "y_end": 2300000.0,
+            "emis_rate": 5.0,
+            "width_m": 10.0,
+            "release_h": 1.0,
+        }],
+    }
+    ok_g, errs_g, warns_g = validate_aermod_pre_run(gen_only, sfc, pfl, pollutant="PM2.5")
+    assert ok_g is True, errs_g
+    assert any("emis_rate" in w and "emis_pm25" in w for w in warns_g), warns_g
+
+
+def test_bent_road_base_elev_conflicts_match_parent_id():
+    """Bug 2: Bent road RD split into RD_1, RD_2 must match user_base_elevs['RD'] and preserve 380 m."""
+    from aermod_qgis.core.terrain_prep import (
+        apply_base_elev_choices,
+        collect_user_base_elevs,
+        detect_base_elev_conflicts,
+    )
+
+    sources = {
+        "crs": "EPSG:32644",
+        "LINE": [{
+            "source_id": "RD",
+            "vertices": [(500000.0, 2300000.0), (500500.0, 2300000.0), (500500.0, 2300500.0)],
+            "emis_rate": 2.0, "width_m": 10.0, "release_h": 1.0, "base_elev": 380.0,
+        }],
+    }
+    proj = build_aermod_project(
+        sources_data=sources, sfc_filename="s.sfc", pfl_filename="s.pfl",
+        pollutant="PM10", start_year=2024, terrain_type="ELEVATED",
+    )
+    assert len(proj.sources.sources) == 2
+    assert [s.source_id for s in proj.sources.sources] == ["RD_1", "RD_2"]
+    assert all(getattr(s, "_parent_source_id") == "RD" for s in proj.sources.sources)
+
+    # Simulate AERMAP assigning 500 m to both segments
+    for s in proj.sources.sources:
+        s.base_elevation = 500.0
+
+    user_elevs = collect_user_base_elevs(sources)
+    assert user_elevs == {"RD": 380.0}
+
+    conflicts = detect_base_elev_conflicts(proj, user_elevs)
+    assert len(conflicts) == 2
+    assert {c["parent_source_id"] for c in conflicts} == {"RD"}
+    assert all(c["user_base_elev"] == 380.0 and c["aermap_base_elev"] == 500.0 for c in conflicts)
+
+    # Choosing 'user' keyed by parent ID restores 380 m on EVERY segment
+    apply_base_elev_choices(proj, conflicts, {"RD": "user"})
+    assert all(s.base_elevation == 380.0 for s in proj.sources.sources)
+
+
+def test_cancel_stops_aermap_and_aermet_subprocesses_and_unload(tmp_path: Path, monkeypatch):
+    """Bug 3: Live cancellation kills sleeping fake AERMAP/AERMET processes; plugin.unload calls cancel_all_processes."""
+    import os, sys, threading, time
+    import aermod_qgis.core.terrain_prep as tp_mod
+    from aermod_qgis.core.process_control import cancel_all_processes
+
+    if os.name == "nt":
+        pytest.skip("Fake POSIX shebang script not applicable on Windows")
+
+    # 1. Cancel sleeping fake AERMAP
+    def fake_prep(src, dst):
+        Path(dst).write_text("SYNTHETIC DEM")
+        return Path(dst)
+
+    def fake_inspect(dem_p, bounds, margin_m=0.0, expected_datum=None, project_crs=None):
+        return {
+            "path": str(dem_p), "extent": (490000.0, 2290000.0, 510000.0, 2310000.0),
+            "resolution": (30.0, 30.0), "datum": "WGS84", "vertical_unit": "metre",
+            "void_count": 0, "covers_project": True, "warnings": [], "errors": [],
+        }
+
+    monkeypatch.setattr(tp_mod, "prepare_dem_with_gdal", fake_prep)
+    monkeypatch.setattr(tp_mod, "inspect_and_validate_dem", fake_inspect)
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    pid_aermap = tmp_path / "aermap.pid"
+    sleeper_map = tmp_path / "sleep_map.py"
+    sleeper_map.write_text(
+        f"import os, pathlib, time\npathlib.Path({str(pid_aermap)!r}).write_text(str(os.getpid()))\ntime.sleep(30)\n",
+        encoding="utf-8",
+    )
+    exe_map = fake_bin / "aermap"
+    exe_map.write_text(f"#!/bin/sh\nexec {sys.executable} {sleeper_map}\n", encoding="utf-8")
+    exe_map.chmod(0o755)
+
+    proj = build_aermod_project(
+        sources_data={"crs": "EPSG:32644", "POINT": [{"source_id": "S1", "x": 500000.0, "y": 2300000.0, "emis_rate": 1.0, "release_h": 30.0, "temp_k": 400.0, "exit_vel": 10.0, "diam_m": 1.0}]},
+        sfc_filename="s.sfc", pfl_filename="s.pfl", pollutant="PM10",
+        grid_spacing=1000.0, grid_radius=500.0, start_year=2024, terrain_type="ELEVATED",
+    )
+    dem = tmp_path / "d.tif"
+    dem.write_text("SYNTHETIC")
+    ev_map = threading.Event()
+    box_map = {}
+
+    def _run_map():
+        box_map["res"] = tp_mod.run_aermap_for_project(
+            project=proj, dem_path=dem, aermap_exe=exe_map,
+            run_dir=tmp_path / "map_run", crs_name="EPSG:32644", cancel_event=ev_map,
+        )
+
+    tm = threading.Thread(target=_run_map)
+    tm.start()
+    deadline = time.time() + 5.0
+    while not pid_aermap.is_file() and time.time() < deadline:
+        time.sleep(0.05)
+    assert pid_aermap.is_file()
+    child_map_pid = int(pid_aermap.read_text().strip())
+    ev_map.set()
+    tm.join(timeout=5.0)
+    assert not tm.is_alive()
+    assert box_map["res"]["ok"] is False and box_map["res"]["cancelled"] is True
+    try:
+        os.kill(child_map_pid, 0)
+        pytest.fail(f"AERMAP child PID {child_map_pid} still alive after cancel")
+    except ProcessLookupError:
+        pass
+
+    # 2. Cancel sleeping fake AERMET via cancel_all_processes()
+    pid_aermet = tmp_path / "aermet.pid"
+    sleeper_met = tmp_path / "sleep_met.py"
+    sleeper_met.write_text(
+        f"import os, pathlib, time\npathlib.Path({str(pid_aermet)!r}).write_text(str(os.getpid()))\ntime.sleep(30)\n",
+        encoding="utf-8",
+    )
+    exe_met = fake_bin / "aermet"
+    exe_met.write_text(f"#!/bin/sh\nexec {sys.executable} {sleeper_met}\n", encoding="utf-8")
+    exe_met.chmod(0o755)
+    ua = tmp_path / "ua.fsl"
+    ua.write_text("SYNTHETIC\n")
+    sf = tmp_path / "sf.ish"
+    sf.write_text("SYNTHETIC\n")
+    box_met = {}
+
+    def _run_met():
+        box_met["res"] = run_aermet_workflow(
+            bin_dir=fake_bin, output_dir=tmp_path / "met_run",
+            start_date="2025/01/01", end_date="2025/01/01",
+            upper_air_file=ua, upper_air_format="FSL", upper_air_station_id="42867",
+            upper_air_lat=21.15, upper_air_lon=79.08, upper_air_elevation_m=310.0,
+            gmt_to_lst_adj=-5,
+            surface_file=sf, surface_format="ISHD", surface_station_id="42867",
+            surface_lat=21.15, surface_lon=79.08, surface_elevation_m=310.0,
+            surface_anemometer_height_m=10.0,
+            site_char_frequency="ANNUAL", site_char_sectors=[(0.0, 360.0)],
+            site_char_records=[(1, 1, 0.2, 1.2, 0.3)], surface_char_source="test",
+        )
+
+    tmet = threading.Thread(target=_run_met)
+    tmet.start()
+    deadline = time.time() + 5.0
+    while not pid_aermet.is_file() and time.time() < deadline:
+        time.sleep(0.05)
+    assert pid_aermet.is_file()
+    child_met_pid = int(pid_aermet.read_text().strip())
+    assert cancel_all_processes() >= 1
+    tmet.join(timeout=5.0)
+    assert not tmet.is_alive()
+    assert box_met["res"]["ok"] is False
+    try:
+        os.kill(child_met_pid, 0)
+        pytest.fail(f"AERMET child PID {child_met_pid} still alive after cancel_all_processes")
+    except ProcessLookupError:
+        pass
+
+    # 3. Verify plugin.unload() calls cancel_all_processes() as well as stop_active_runs()
+    import aermod_qgis.plugin as plugin_mod
+    import aermod_qgis.core.process_control as pc_mod
+    import pyaermod.runner as runner_mod
+    called = []
+    monkeypatch.setattr(runner_mod, "stop_active_runs", lambda: called.append("aermod"))
+    monkeypatch.setattr(pc_mod, "cancel_all_processes", lambda: called.append("procs") or 0)
+    plugin_mod.AermodQgisPlugin(None).unload()
+    assert "aermod" in called and "procs" in called
+
+
+def test_flat_mode_disables_dfault():
+    """Bug 4: AERMOD ignores FLAT under DFAULT (W206); FLAT must omit DFAULT on MODELOPT."""
+    proj = build_aermod_project(
+        sources_data={
+            "crs": "EPSG:32644",
+            "POINT": [{"source_id": "S1", "x": 500000.0, "y": 2300000.0, "emis_rate": 1.0, "release_h": 30.0, "temp_k": 400.0, "exit_vel": 10.0, "diam_m": 1.0}],
+        },
+        sfc_filename="s.sfc", pfl_filename="s.pfl", pollutant="PM10",
+        start_year=2024, terrain_type="FLAT", regulatory_default=True,
+    )
+    inp = proj.to_aermod_input()
+    modelopt_line = [ln for ln in inp.splitlines() if "MODELOPT" in ln][0]
+    assert "FLAT" in modelopt_line
+    assert "DFAULT" not in modelopt_line
+
+
+def test_transform_bounds_for_latlon_dem():
+    """Bug 5: Geographic EPSG:4326 DEMs must compare transformed lat/lon bounds instead of meters."""
+    from pyproj import CRS
+    from aermod_qgis.core.terrain_prep import _transform_bounds
+
+    # Synthetic UTM Zone 44N coordinates (~24.2 N, 82.6 E)
+    utm_bounds = (660000.0, 2675000.0, 665000.0, 2680000.0)
+    lon_min, lat_min, lon_max, lat_max = _transform_bounds(utm_bounds, "EPSG:32644", CRS.from_epsg(4326))
+    assert 82.0 < lon_min < lon_max < 83.5
+    assert 23.5 < lat_min < lat_max < 25.0
+
+
+def test_scan_dem_voids_catches_undeclared_sentinels():
+    """Bug 6: Undeclared -32768 / -9999 voids pass through unless explicitly scanned."""
+    from aermod_qgis.core.terrain_prep import _scan_dem_voids
+
+    clean = np.array([[300.0, 310.0], [320.0, 330.0]])
+    assert _scan_dem_voids(clean, None) == (0, 0, "")
+
+    srtm_void = np.array([[300.0, -32768.0], [320.0, -9999.0]])
+    decl, undecl, detail = _scan_dem_voids(srtm_void, None)
+    assert decl == 0 and undecl == 2 and "-32768.0" in detail
+
+    declared = np.array([[300.0, -9999.0], [320.0, 330.0]])
+    decl2, undecl2, _ = _scan_dem_voids(declared, -9999.0)
+    assert decl2 == 1 and undecl2 == 0
+
+
+def test_compute_sfc_stats_counts_missing_pbl_hours(tmp_path: Path):
+    """Bug 7: Hours with valid ws but missing H=-999 / u*=-9 / L=-99999 must count toward missing_pct."""
+    from aermod_qgis.core.aermet_workflow import _compute_sfc_stats
+
+    sfc = tmp_path / "pbl_miss.sfc"
+    lines = [
+        "   24.200N   82.600E          UA_ID: 42867     SF_ID: 42867     OS_ID:          VERSION: 26135",
+    ]
+    # 79 valid hours + 21 missing PBL hours (ws valid = 3.0 m/s, H = -999, u* = -9, L = -99999)
+    for i in range(100):
+        day = 1 + (i // 24)
+        hr = 1 + (i % 24)
+        if i < 21:
+            lines.append(f"25  1 {day:2d}  {day:2d} {hr:2d} -999.0 -9.000 -9.000 -9.000 -999.  -999. -99999.0  0.100  1.00  0.15   3.00  180.0   10.0  293.0    2.0  0  0.00   50.  1013.  99  NAD  NS")
+        else:
+            lines.append(f"25  1 {day:2d}  {day:2d} {hr:2d}   15.0  0.250  0.600  0.005  400.   250.  -40.0  0.100  1.00  0.15   3.00  180.0   10.0  293.0    2.0  0  0.00   50.  1013.  2  NAD  NS")
+    sfc.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+    stats = _compute_sfc_stats(sfc)
+    assert stats["missing_ws_pct"] == 0.0
+    assert stats["missing_h_pct"] == 21.0
+    assert stats["missing_ustar_pct"] == 21.0
+    assert stats["missing_l_pct"] == 21.0
+    assert stats["missing_any_pct"] == 21.0
+
+
+def test_onsite_excel_alone_rejected_without_cloud_source(tmp_path: Path):
+    """Bug 8: On-site Excel alone (no SURFACE file) must stop because it provides no cloud/radiation source."""
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    exe = fake_bin / "aermet"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    exe.chmod(0o755)
+    ua = tmp_path / "ua.fsl"
+    ua.write_text("SYNTHETIC\n")
+    os_xl = tmp_path / "onsite.xlsx"
+    pd.DataFrame({
+        "datetime": ["2025-01-01 01:00"],
+        "wd": [180.0], "ws": [3.0], "temp_c": [20.0],
+    }).to_excel(os_xl, index=False)
+
+    res = run_aermet_workflow(
+        bin_dir=fake_bin, output_dir=tmp_path / "out",
+        start_date="2025/01/01", end_date="2025/01/01",
+        upper_air_file=ua, upper_air_format="FSL", upper_air_station_id="42867",
+        upper_air_lat=24.2, upper_air_lon=82.6, upper_air_elevation_m=310.0,
+        gmt_to_lst_adj=-5,
+        onsite_excel_path=os_xl, onsite_station_id="SITE01",
+        onsite_lat=24.2, onsite_lon=82.6, onsite_elevation_m=300.0,
+        onsite_wind_height_m=10.0, onsite_temp_height_m=10.0, onsite_threshold_ms=0.5,
+        site_char_frequency="ANNUAL", site_char_sectors=[(0.0, 360.0)],
+        site_char_records=[(1, 1, 0.2, 1.2, 0.3)], surface_char_source="test",
+    )
+    assert res["ok"] is False
+    assert any("cloud" in e.lower() for e in res["errors"]), res["errors"]
