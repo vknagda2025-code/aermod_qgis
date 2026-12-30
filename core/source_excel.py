@@ -61,9 +61,19 @@ SAMPLE_ROWS: Dict[str, Dict[str, Any]] = {
         "x_dimension": 250.0,
         "y_dimension": 180.0,
         "pit_depth": 25.0,
+        "angle": 0.0,
         "emis_rate": 8.0,
         "release_h": 0.0,
         "base_elev": 0.0,
+    },
+    "RECEPTOR": {
+        "receptor_id": "SAMPLE_REC",
+        "x": 500500.0,
+        "y": 4000500.0,
+        "z_elev": 0.0,
+        "z_hill": 0.0,
+        "z_flag": 0.0,
+        "label": "Sample discrete receptor",
     },
 }
 
@@ -140,14 +150,15 @@ def export_sources_to_excel(
     out_xlsx_path: Union[str, Path],
     include_samples_if_empty: bool = False,
 ) -> Path:
-    """Export standardized sources dictionary to a multi-sheet Excel workbook.
+    """Export standardized sources and discrete receptors dictionary to a multi-sheet Excel workbook.
 
     Creates sheets:
     - PROJECT_INFO: CRS and metadata
     - POINT: Point sources (stacks, flares, vents)
-    - LINE: Line sources (roadways, conveyors)
+    - LINE: Line sources (roadways, conveyors; supports road_mode='LINE'|'VOLUME' and vol_spacing)
     - AREAPOLY: Area polygon sources (stockpiles, tailings)
-    - OPENPIT: Open pit sources (mines, quarries)
+    - OPENPIT: Open pit sources (mines, quarries; supports optional rotation 'angle')
+    - RECEPTOR: Optional discrete receptor points (DISCCART)
 
     Args:
         sources_data: Standard sources dictionary from QGIS or core runner.
@@ -172,19 +183,21 @@ def export_sources_to_excel(
                 "Template Version",
                 "LINE Geometry Note",
                 "OPENPIT Geometry Note",
+                "RECEPTOR Sheet Note",
             ],
             "Value": [
                 crs_val,
-                "AERMOD Source Inventory Template",
-                "1.2.0",
-                "If 'vertices' is populated, it defines the full road geometry and takes precedence over x_start/x_end. Editing x_end alone has no effect on multi-point roads unless 'vertices' is also updated or cleared.",
-                "Custom polygon 'vertices' are preserved on reimport unless x_dimension or y_dimension are edited.",
+                "AERMOD Source & Receptor Inventory Template",
+                "1.3.0",
+                "If 'vertices' is populated, it defines the full road geometry and takes precedence over x_start/x_end. Set road_mode='VOLUME' and vol_spacing (m) to model a road as spaced VolumeSource elements.",
+                "Custom polygon 'vertices' are preserved on reimport unless x_dimension or y_dimension are edited. Leave 'angle' blank to auto-fit a rotated rectangle from polygon vertices, or enter degrees clockwise from North (-180 to 180).",
+                "Optional discrete receptor points exported as DISCCART. z_elev and z_hill are updated by AERMAP when terrain_type='ELEVATED'.",
             ],
         })
         df_info.to_excel(writer, sheet_name="PROJECT_INFO", index=False)
 
-        # 2. Export each source type
-        for stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT"):
+        # 2. Export each source type and discrete receptors
+        for stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT", "RECEPTOR"):
             raw_items = sources_data.get(stype, [])
             rows: List[Dict[str, Any]] = []
 
@@ -212,6 +225,8 @@ def export_sources_to_excel(
                     cols = ["source_id", "src_group", "vertices"] + [c for c in cols if c not in ("source_id", "src_group")]
                 elif stype == "OPENPIT":
                     cols = ["source_id", "src_group", "vertices", "x", "y", "x_dimension", "y_dimension"] + [c for c in cols if c not in ("source_id", "src_group")]
+                elif stype == "RECEPTOR":
+                    cols = ["receptor_id", "x", "y"] + [c for c in cols if c != "receptor_id"]
                 df_sheet = pd.DataFrame(columns=cols)
 
             df_sheet.to_excel(writer, sheet_name=stype, index=False)
@@ -282,13 +297,14 @@ def import_sources_from_excel(
         "LINE": [],
         "AREAPOLY": [],
         "OPENPIT": [],
+        "RECEPTOR": [],
         "_present_sheets": [],
     }
 
     present_sheets: List[str] = []
 
     # Map sheets
-    for target_stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT"):
+    for target_stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT", "RECEPTOR"):
         matching_sheet = None
         for sname in excel.sheet_names:
             if sname.strip().upper() == target_stype:
@@ -311,6 +327,41 @@ def import_sources_from_excel(
             row_dict = row.to_dict()
             # Clean nan values
             cleaned_row = {k: v for k, v in row_dict.items() if pd.notna(v)}
+
+            if target_stype == "RECEPTOR":
+                raw_rid = str(cleaned_row.get("receptor_id", cleaned_row.get("source_id", ""))).strip()
+                if not raw_rid:
+                    if any(k not in ("receptor_id", "source_id") for k in cleaned_row.keys()):
+                        if strict:
+                            raise ValueError(
+                                f"Sheet '{matching_sheet}' Row {idx+2}: Missing or blank 'receptor_id' for receptor with data."
+                            )
+                        warn_list.append(
+                            f"Sheet '{matching_sheet}' Row {idx+2}: Skipped receptor with missing or blank 'receptor_id'."
+                        )
+                    continue
+                if raw_rid.upper().startswith("SAMPLE_"):
+                    continue
+                rec_attrs = validate_attributes("RECEPTOR", cleaned_row, prefix_id=f"R{idx+1}")
+                raw_x = cleaned_row.get("x", cleaned_row.get("easting"))
+                raw_y = cleaned_row.get("y", cleaned_row.get("northing"))
+                if is_blank_or_null(raw_x) or is_blank_or_null(raw_y):
+                    raise ValueError(
+                        f"Sheet '{matching_sheet}' Row {idx+2}: Missing or blank coordinate for RECEPTOR '{raw_rid}'. "
+                        f"Both X and Y (or easting/northing) must be provided."
+                    )
+                try:
+                    rx = float(raw_x)
+                    ry = float(raw_y)
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(
+                        f"Sheet '{matching_sheet}' Row {idx+2}: Invalid non-numeric coordinate for RECEPTOR '{raw_rid}' (x='{raw_x}', y='{raw_y}')."
+                    ) from exc
+                rec_attrs["x"] = rx
+                rec_attrs["y"] = ry
+                result["RECEPTOR"].append(rec_attrs)
+                continue
+
             raw_sid = str(cleaned_row.get("source_id", "")).strip().upper()
             if not raw_sid:
                 # If row contains data but source_id is blank, handle error or warning

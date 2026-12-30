@@ -76,6 +76,7 @@ def test_schema_definitions():
     assert "LINE" in SCHEMAS
     assert "AREAPOLY" in SCHEMAS
     assert "OPENPIT" in SCHEMAS
+    assert "RECEPTOR" in SCHEMAS
 
     point_fields = get_schema_field_names("POINT")
     assert point_fields == [
@@ -86,7 +87,7 @@ def test_schema_definitions():
     line_fields = get_schema_field_names("LINE")
     assert line_fields == [
         "source_id", "src_group", "emis_rate", "emis_pm10", "emis_pm25", "emis_so2", "emis_nox",
-        "release_h", "init_sy", "init_sz", "width_m", "base_elev"
+        "release_h", "init_sy", "init_sz", "width_m", "base_elev", "road_mode", "vol_spacing"
     ]
 
     area_fields = get_schema_field_names("AREAPOLY")
@@ -98,8 +99,11 @@ def test_schema_definitions():
     pit_fields = get_schema_field_names("OPENPIT")
     assert pit_fields == [
         "source_id", "src_group", "emis_rate", "emis_pm10", "emis_pm25", "emis_so2", "emis_nox",
-        "release_h", "pit_depth", "base_elev"
+        "release_h", "pit_depth", "base_elev", "angle"
     ]
+
+    rec_fields = get_schema_field_names("RECEPTOR")
+    assert rec_fields == ["receptor_id", "z_elev", "z_hill", "z_flag", "label"]
 
 
 def test_schema_attribute_validation():
@@ -1793,7 +1797,7 @@ def test_extract_utm_zone_and_datum():
 
 
 def test_check_non_rectangular_openpits(tmp_path: Path):
-    """Section 6: Detect non-rectangular OPENPIT polygons and require confirmation."""
+    """Section 6: Exact axis-aligned/rotated rectangles pass; irregular polygons require confirmation."""
     from aermod_qgis.core.terrain_prep import check_non_rectangular_openpits
 
     rect_sources = {
@@ -1804,6 +1808,7 @@ def test_check_non_rectangular_openpits(tmp_path: Path):
     }
     assert check_non_rectangular_openpits(rect_sources) == []
 
+    # A 45-degree rotated square is an EXACT rotated rectangle in AERMOD (no confirmation warning needed)
     diamond_sources = {
         "crs": "EPSG:32644",
         "OPENPIT": [{
@@ -1814,17 +1819,30 @@ def test_check_non_rectangular_openpits(tmp_path: Path):
             "vertices": [(500000.0, 2300000.0), (500100.0, 2300100.0), (500000.0, 2300200.0), (499900.0, 2300100.0)],
         }],
     }
-    non_rect = check_non_rectangular_openpits(diamond_sources)
+    assert check_non_rectangular_openpits(diamond_sources) == []
+
+    # A truly non-rectangular trapezoid must trigger confirmation with its fitted rotated rectangle
+    trap_sources = {
+        "crs": "EPSG:32644",
+        "OPENPIT": [{
+            "source_id": "TRAP_PIT",
+            "emis_rate": 2.0,
+            "release_h": 0.0,
+            "pit_depth": 15.0,
+            "vertices": [(500000.0, 2300000.0), (500300.0, 2300000.0), (500220.0, 2300150.0), (500050.0, 2300150.0)],
+        }],
+    }
+    non_rect = check_non_rectangular_openpits(trap_sources)
     assert len(non_rect) == 1
-    assert non_rect[0]["source_id"] == "DIAM_PIT"
-    assert non_rect[0]["modeled_x_sw"] == 499900.0
-    assert non_rect[0]["modeled_x_dimension"] == 200.0
+    assert non_rect[0]["source_id"] == "TRAP_PIT"
+    assert non_rect[0]["area_diff_pct"] > 1.0
+    assert -180.0 <= non_rect[0]["modeled_angle"] <= 180.0
 
     sfc_dummy = _write_synthetic_sfc(tmp_path / "site.sfc", 2024)
     pfl_dummy = tmp_path / "site.pfl"
     pfl_dummy.write_text("DUMMY PFL")
     res = run_aermod_pipeline(
-        sources_geojson_dict=diamond_sources, sfc_path=sfc_dummy, pfl_path=pfl_dummy,
+        sources_geojson_dict=trap_sources, sfc_path=sfc_dummy, pfl_path=pfl_dummy,
         dem_path=None, output_dir=tmp_path / "pit_confirm", bin_dir=tmp_path / "no_bin",
         terrain_type="FLAT", confirm_openpit_rectangles=False,
     )
@@ -2875,3 +2893,270 @@ def test_onsite_excel_alone_rejected_without_cloud_source(tmp_path: Path):
     )
     assert res["ok"] is False
     assert any("cloud" in e.lower() for e in res["errors"]), res["errors"]
+
+
+def test_discrete_receptors_inp_aermap_and_excel_roundtrip(tmp_path: Path):
+    """Feature 1: Discrete receptors (DISCCART) work in AERMODProject, AERMAPProject, and Excel round-trip."""
+    from pyaermod.aermap import AERMAPProject
+    from aermod_qgis.core.aermod_runner import build_aermod_project
+    from aermod_qgis.core.source_excel import export_sources_to_excel, import_sources_from_excel
+
+    data = {
+        "crs": "EPSG:32644",
+        "POINT": [{
+            "source_id": "STK1", "src_group": "PLANT", "x": 650000.0, "y": 2670000.0,
+            "emis_pm10": 5.0, "release_h": 30.0, "temp_k": 400.0, "exit_vel": 12.0, "diam_m": 2.0, "base_elev": 300.0,
+        }],
+        "RECEPTOR": [
+            {"receptor_id": "REC1", "x": 651000.0, "y": 2670500.0, "z_elev": 305.0, "z_hill": 310.0, "z_flag": 1.5, "label": "Station A"},
+            {"receptor_id": "REC2", "x": 649200.0, "y": 2669800.0, "z_elev": 298.0, "z_hill": 300.0, "z_flag": 0.0, "label": "Station B"},
+        ],
+    }
+
+    # Pre-run validation passes
+    ok, errs, _ = validate_aermod_pre_run(data, pollutant="PM10")
+    assert ok, errs
+
+    # Build project and verify DISCCART lines in aermod.inp
+    proj = build_aermod_project(data, "site.sfc", "site.pfl", pollutant="PM10", start_year=2025)
+    assert len(proj.receptors.discrete_receptors) == 2
+    inp = proj.to_aermod_input()
+    assert "DISCCART" in inp
+    assert "651000.0000" in inp
+    assert "2670500.0000" in inp
+
+    # Verify AERMAPProject includes discrete receptors
+    aermap_proj = AERMAPProject.from_aermod_project(proj, dem_files=["dem.tif"], utm_zone=44, datum="WGS84", buffer=None)
+    aermap_inp = aermap_proj.to_aermap_input()
+    assert "651000" in aermap_inp and "649200" in aermap_inp
+
+    # Excel round-trip preserves RECEPTOR sheet
+    xl = tmp_path / "sources_with_receptors.xlsx"
+    export_sources_to_excel(data, xl)
+    reimported = import_sources_from_excel(xl, strict=True)
+    assert len(reimported["RECEPTOR"]) == 2
+    assert reimported["RECEPTOR"][0]["receptor_id"] == "REC1"
+    assert abs(reimported["RECEPTOR"][0]["x"] - 651000.0) < 1e-6
+    assert abs(reimported["RECEPTOR"][0]["z_flag"] - 1.5) < 1e-6
+
+    # Missing receptor coordinate must fail validation
+    bad_data = dict(data, RECEPTOR=[{"receptor_id": "BAD_R", "x": None, "y": 2670000.0}])
+    ok_bad, errs_bad, _ = validate_aermod_pre_run(bad_data, pollutant="PM10")
+    assert not ok_bad
+    assert any("BAD_R" in e for e in errs_bad)
+
+
+def test_rotated_openpit_fit_and_inp_angle(tmp_path: Path):
+    """Feature 2: Rotated OPENPIT polygons fit exact AERMOD angle, corner, dimensions, and area."""
+    import math
+    from pyaermod.validator import Validator
+    from aermod_qgis.core.terrain_prep import (
+        check_non_rectangular_openpits,
+        fit_rotated_openpit,
+        openpit_corners_from_params,
+    )
+    from aermod_qgis.core.aermod_runner import build_aermod_project
+
+    # Build a 400 x 200 m pit rotated 30 degrees clockwise from North
+    x_sw_true, y_sw_true = 650000.0, 2670000.0
+    x_dim_true, y_dim_true, angle_true = 400.0, 200.0, 30.0
+    corners = openpit_corners_from_params(x_sw_true, y_sw_true, x_dim_true, y_dim_true, angle_true)
+
+    fit = fit_rotated_openpit(corners)
+    assert fit["is_rectangular"] is True
+    assert fit["is_rotated"] is True
+    assert abs(fit["angle"] - 30.0) < 0.05
+    assert abs(fit["x_dimension"] - 400.0) < 0.05
+    assert abs(fit["y_dimension"] - 200.0) < 0.05
+    assert abs(fit["modeled_area"] - 80000.0) < 1.0
+    assert fit["area_diff_pct"] < 0.01
+
+    sources = {
+        "crs": "EPSG:32644",
+        "OPENPIT": [{
+            "source_id": "RPIT1", "src_group": "MINE",
+            "emis_pm10": 8.0, "release_h": 0.0, "pit_depth": 20.0, "base_elev": 300.0,
+            "vertices": corners,
+        }],
+    }
+    assert check_non_rectangular_openpits(sources) == []
+    proj = build_aermod_project(sources, "site.sfc", "site.pfl", pollutant="PM10", start_year=2025)
+    pit_src = proj.sources.sources[0]
+    assert abs(pit_src.angle - 30.0) < 0.05
+    assert abs(pit_src.emission_rate - (8.0 / 80000.0)) < 1e-8
+
+    # Verify exact corner round-trip against pyaermod.Validator._openpit_vertices
+    rebuilt = Validator._openpit_vertices(pit_src)
+    for ox, oy in corners:
+        assert min(math.hypot(ox - rx, oy - ry) for rx, ry in rebuilt) < 0.05
+
+    inp = proj.to_aermod_input()
+    assert "OPENPIT" in inp
+    assert "30.00" in inp
+
+    # Explicit angle with center coordinates (no vertices)
+    center_sources = {
+        "crs": "EPSG:32644",
+        "OPENPIT": [{
+            "source_id": "RPIT2", "x": 650200.0, "y": 2670100.0,
+            "x_dimension": 300.0, "y_dimension": 150.0, "angle": -25.0,
+            "emis_pm10": 4.5, "release_h": 0.0, "pit_depth": 15.0,
+        }],
+    }
+    ok_c, errs_c, _ = validate_aermod_pre_run(center_sources, pollutant="PM10")
+    assert ok_c, errs_c
+    proj_c = build_aermod_project(center_sources, "site.sfc", "site.pfl", pollutant="PM10", start_year=2025)
+    assert abs(proj_c.sources.sources[0].angle - (-25.0)) < 0.01
+
+
+def test_volume_source_haul_road_and_parent_mapping():
+    """Feature 3: LINE source with road_mode='VOLUME' generates spaced VolumeSource elements preserving total g/s."""
+    from pyaermod import VolumeSource
+    from aermod_qgis.core.aermod_runner import build_aermod_project
+    from aermod_qgis.core.terrain_prep import apply_base_elev_choices, detect_base_elev_conflicts
+
+    # L-shaped bent road: 300 m east + 200 m north = 500 m total
+    road = {
+        "crs": "EPSG:32644",
+        "LINE": [{
+            "source_id": "HAULRD", "src_group": "HAULAGE",
+            "vertices": [(650000.0, 2670000.0), (650300.0, 2670000.0), (650300.0, 2670200.0)],
+            "emis_pm10": 10.0, "release_h": 3.0, "init_sy": 6.0, "init_sz": 2.5,
+            "width_m": 12.0, "base_elev": 310.0,
+            "road_mode": "VOLUME", "vol_spacing": 100.0,
+        }],
+    }
+    ok, errs, _ = validate_aermod_pre_run(road, pollutant="PM10")
+    assert ok, errs
+
+    proj = build_aermod_project(road, "site.sfc", "site.pfl", pollutant="PM10", start_year=2025)
+    vols = proj.sources.sources
+    assert len(vols) == 5
+    assert all(isinstance(v, VolumeSource) for v in vols)
+    assert all(len(v.source_id) <= 12 for v in vols)
+    assert len({v.source_id for v in vols}) == 5
+    assert abs(sum(v.emission_rate for v in vols) - 10.0) < 1e-9
+    assert all(v._parent_source_id == "HAULRD" for v in vols)
+    assert all(v.initial_lateral_dimension == 6.0 for v in vols)
+    assert all(v.initial_vertical_dimension == 2.5 for v in vols)
+
+    # SRCGROUP includes every generated volume ID
+    grp_defs = {g.group_name: g.member_source_ids for g in proj.sources.group_definitions}
+    assert "HAULAGE" in grp_defs
+    assert set(grp_defs["HAULAGE"]) == {v.source_id for v in vols}
+
+    # AERMAP base_elev conflict detection maps volumes back to parent HAULRD
+    for v in vols:
+        v.base_elevation = 335.0
+    conflicts = detect_base_elev_conflicts(proj, {"HAULRD": 310.0})
+    assert len(conflicts) == 5
+    apply_base_elev_choices(proj, conflicts, "user")
+    assert all(v.base_elevation == 310.0 for v in vols)
+
+    # Missing vol_spacing must fail pre-run validation
+    bad_road = {
+        "crs": "EPSG:32644",
+        "LINE": [{
+            "source_id": "HAULRD", "vertices": [(650000.0, 2670000.0), (650200.0, 2670000.0)],
+            "emis_pm10": 5.0, "release_h": 2.0, "init_sy": 5.0, "init_sz": 2.0,
+            "road_mode": "VOLUME", "vol_spacing": None,
+        }],
+    }
+    ok_b, errs_b, _ = validate_aermod_pre_run(bad_road, pollutant="PM10")
+    assert not ok_b
+    assert any("vol_spacing" in e for e in errs_b)
+
+
+def test_particle_and_gas_deposition_and_run_record(tmp_path: Path):
+    """Feature 4: Particle and gas deposition validation, deck emission, ALPHA switch, and run_record.json."""
+    import json
+    from aermod_qgis.core.aermod_runner import build_aermod_project, parse_deposition_config
+
+    sources = {
+        "crs": "EPSG:32644",
+        "POINT": [{
+            "source_id": "STK1", "x": 650000.0, "y": 2670000.0,
+            "emis_pm10": 5.0, "emis_so2": 3.0,
+            "release_h": 35.0, "temp_k": 410.0, "exit_vel": 14.0, "diam_m": 2.0, "base_elev": 300.0,
+        }],
+        "RECEPTOR": [{"receptor_id": "R1", "x": 650500.0, "y": 2670500.0}],
+    }
+
+    # 1. Particle deposition (DEPOS, DDEP, WDEP)
+    p_cfg = {
+        "mode": "PARTICLE",
+        "deposition_outputs": ["DEPOS", "DDEP", "WDEP"],
+        "diameters": "2.5, 10.0",
+        "mass_fractions": "0.4, 0.6",
+        "densities": "1.0, 1.0",
+        "diameter_convention": "stokes",
+    }
+    ok_p, errs_p, _ = validate_aermod_pre_run(sources, pollutant="PM10", deposition_config=p_cfg)
+    assert ok_p, errs_p
+    proj_p = build_aermod_project(sources, "site.sfc", "site.pfl", pollutant="PM10", start_year=2025, deposition_config=p_cfg)
+    inp_p = proj_p.to_aermod_input()
+    assert "DEPOS" in inp_p and "DDEP" in inp_p and "WDEP" in inp_p
+    assert "PARTDIAM" in inp_p and "MASSFRAX" in inp_p and "PARTDENS" in inp_p
+    assert "DFAULT" in inp_p
+
+    # Aerodynamic diameters with density != 1.0 trigger warning
+    _, _, _, errs_a, warns_a = parse_deposition_config({
+        "mode": "PARTICLE", "deposition_outputs": ["DDEP"],
+        "diameters": [2.5, 10.0], "mass_fractions": [0.5, 0.5], "densities": [2.5, 2.5],
+        "diameter_convention": "aerodynamic",
+    })
+    assert not errs_a
+    assert any("aerodynamic" in w.lower() for w in warns_a)
+
+    # Output flags with mode=NONE rejected
+    _, _, _, errs_n, _ = parse_deposition_config({"mode": "NONE", "deposition_outputs": ["DEPOS"]})
+    assert errs_n
+
+    # 2. Gas deposition requires ALPHA (disables DFAULT)
+    g_cfg = {
+        "mode": "GAS",
+        "deposition_outputs": ["DDEP"],
+        "diffusivity": 0.12,
+        "diffusivity_water": 1.5e-5,
+        "cuticular_resistance": 200.0,
+        "henry_constant": 1.2,
+    }
+    ok_g, errs_g, warns_g = validate_aermod_pre_run(sources, pollutant="SO2", deposition_config=g_cfg)
+    assert ok_g, errs_g
+    assert any("ALPHA" in w for w in warns_g)
+    proj_g = build_aermod_project(sources, "site.sfc", "site.pfl", pollutant="SO2", start_year=2025, deposition_config=g_cfg)
+    inp_g = proj_g.to_aermod_input()
+    assert "GASDEPOS" in inp_g
+    assert "ALPHA" in inp_g
+    assert "DFAULT" not in inp_g
+
+    # Missing gas parameters rejected
+    _, _, _, errs_gm, _ = parse_deposition_config({"mode": "GAS", "deposition_outputs": ["DDEP"], "diffusivity": 0.1})
+    assert len(errs_gm) == 3
+
+    # 3. run_record.json records deposition_config and discrete_receptor_count
+    sfc_file = _write_synthetic_sfc(tmp_path / "site.sfc", 2025)
+    pfl_file = tmp_path / "site.pfl"
+    pfl_file.write_text("DUMMY PFL\n")
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_aermod = fake_bin / "aermod"
+    fake_aermod.write_text(
+        "#!/bin/sh\n"
+        "echo '*** AERMOD Finishes Successfully ***' > aermod.out\n"
+        "echo '   Total Number of Fatal Error Messages:         0' >> aermod.out\n"
+        "echo '   Total Number of Warning Messages:             0' >> aermod.out\n"
+        "echo '   Total Number of Informational Messages:       0' >> aermod.out\n"
+        "exit 1\n"
+    )
+    fake_aermod.chmod(0o755)
+    res = run_aermod_pipeline(
+        sources_geojson_dict=sources, sfc_path=sfc_file, pfl_path=pfl_file,
+        dem_path=None, output_dir=tmp_path / "dep_run", bin_dir=fake_bin,
+        pollutant="SO2", terrain_type="FLAT", deposition_config=g_cfg,
+    )
+    assert "ALPHA enabled (required for GASDEPOS)" in res["non_default_options"]
+    rec = json.loads(Path(res["run_record_path"]).read_text(encoding="utf-8"))
+    assert rec["options"]["discrete_receptor_count"] == 1
+    assert rec["options"]["deposition_config"]["mode"] == "GAS"
+

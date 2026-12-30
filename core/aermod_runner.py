@@ -12,6 +12,7 @@ to pyaermod 2.3.0. Custom logic retained here is limited to:
 CRITICAL: Pure Python module - DO NOT IMPORT qgis.core or PyQt.
 """
 
+import copy
 from datetime import datetime
 import json
 import math
@@ -34,15 +35,19 @@ from pyaermod import (
     AreaPolySource,
     CartesianGrid,
     ControlPathway,
+    DiscreteReceptor,
+    GasDepositionParams,
     LineSource,
     MeteorologyPathway,
     OpenPitSource,
     OutputPathway,
+    ParticleDepositionParams,
     PointSource,
     ReceptorPathway,
     SourceGroupDefinition,
     SourcePathway,
     Validator,
+    VolumeSource,
 )
 from pyaermod.aermet import read_surface_period
 from pyaermod.aermod_outputs import read_plotfile
@@ -67,6 +72,9 @@ from .terrain_prep import (
     collect_user_base_elevs,
     extract_utm_zone_and_datum,
     find_aermap_executable,
+    fit_rotated_openpit,
+    normalize_openpit_angle,
+    openpit_corners_from_params,
     run_aermap_for_project,
 )
 
@@ -301,6 +309,497 @@ def _generate_segment_id(base_sid: str, seg_idx: int, existing_ids: Set[str]) ->
     return cand1
 
 
+def _sample_polyline_points(pts: Sequence[Tuple[float, float]], spacing: float) -> List[Tuple[float, float]]:
+    """Place evenly spaced volume source centers along a polyline at midpoint intervals."""
+    if len(pts) < 2 or spacing <= 0:
+        return []
+    seg_lengths = [math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1)]
+    total_len = sum(seg_lengths)
+    if total_len <= 0:
+        return []
+    n_vols = max(1, int(math.ceil(total_len / spacing)))
+    step = total_len / n_vols
+    centers: List[Tuple[float, float]] = []
+    seg_idx = 0
+    seg_start_dist = 0.0
+    for k in range(n_vols):
+        target_d = (k + 0.5) * step
+        while seg_idx < len(seg_lengths) - 1 and seg_start_dist + seg_lengths[seg_idx] < target_d:
+            seg_start_dist += seg_lengths[seg_idx]
+            seg_idx += 1
+        slen = seg_lengths[seg_idx]
+        t = 0.0 if slen <= 0 else max(0.0, min(1.0, (target_d - seg_start_dist) / slen))
+        x = pts[seg_idx][0] + t * (pts[seg_idx + 1][0] - pts[seg_idx][0])
+        y = pts[seg_idx][1] + t * (pts[seg_idx + 1][1] - pts[seg_idx][1])
+        centers.append((x, y))
+    return centers
+
+
+def _normalize_discrete_receptors(
+    sources_data: Any,
+    discrete_receptors: Optional[Sequence[Any]] = None,
+) -> Tuple[List[DiscreteReceptor], List[str]]:
+    """Parse and validate optional discrete receptor points (DISCCART).
+
+    Accepts ``DiscreteReceptor`` instances or dicts with ``x``, ``y``, and optional
+    ``z_elev``, ``z_hill``, ``z_flag``, ``label`` / ``receptor_id``. Never invents (0, 0).
+    """
+    raw_items: List[Any] = []
+    if discrete_receptors is not None:
+        raw_items.extend(discrete_receptors)
+    elif isinstance(sources_data, dict):
+        if sources_data.get("type") == "FeatureCollection":
+            for feat in sources_data.get("features", []):
+                props = feat.get("properties", {}) or {}
+                stype = str(props.get("source_type", props.get("feature_type", ""))).strip().upper()
+                if stype == "RECEPTOR":
+                    geom = feat.get("geometry", {}) or {}
+                    coords = geom.get("coordinates", [])
+                    if geom.get("type") == "Point" and len(coords) >= 2:
+                        item = dict(props)
+                        item["x"] = coords[0]
+                        item["y"] = coords[1]
+                        raw_items.append(item)
+        else:
+            recs = sources_data.get("RECEPTOR", [])
+            if isinstance(recs, list):
+                raw_items.extend(recs)
+
+    parsed: List[DiscreteReceptor] = []
+    errors: List[str] = []
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, DiscreteReceptor):
+            if not (math.isfinite(item.x_coord) and math.isfinite(item.y_coord)):
+                errors.append(f"Discrete receptor #{idx + 1} has non-finite coordinates.")
+                continue
+            parsed.append(item)
+            continue
+        if not isinstance(item, dict):
+            errors.append(f"Discrete receptor #{idx + 1} must be a dict or DiscreteReceptor.")
+            continue
+        rid = str(item.get("receptor_id", item.get("source_id", item.get("label", f"R{idx + 1}"))) or f"R{idx + 1}").strip()
+        raw_x = item.get("x", item.get("easting"))
+        raw_y = item.get("y", item.get("northing"))
+        if is_blank_or_null(raw_x) or is_blank_or_null(raw_y):
+            errors.append(f"Discrete receptor '{rid}': missing x/y coordinate.")
+            continue
+        try:
+            rx = float(raw_x)
+            ry = float(raw_y)
+            if not (math.isfinite(rx) and math.isfinite(ry)):
+                raise ValueError("non-finite coordinate")
+        except (ValueError, TypeError):
+            errors.append(f"Discrete receptor '{rid}': invalid numeric coordinate (x={raw_x!r}, y={raw_y!r}).")
+            continue
+        try:
+            attrs = validate_attributes("RECEPTOR", item, prefix_id=rid)
+            z_elev = float(attrs["z_elev"]) if attrs.get("z_elev") is not None else 0.0
+            z_hill = float(attrs["z_hill"]) if attrs.get("z_hill") is not None else 0.0
+            z_flag = float(attrs["z_flag"]) if attrs.get("z_flag") is not None else 0.0
+            label = str(attrs.get("label") or attrs.get("receptor_id") or rid).strip()
+        except ValueError as exc:
+            errors.append(f"Discrete receptor '{rid}': {exc}")
+            continue
+        if not (math.isfinite(z_elev) and math.isfinite(z_hill) and math.isfinite(z_flag)):
+            errors.append(f"Discrete receptor '{rid}': elevation/hill/flagpole heights must be finite numbers.")
+            continue
+        if z_flag < 0.0:
+            errors.append(f"Discrete receptor '{rid}': flagpole height z_flag cannot be negative ({z_flag} m).")
+            continue
+        parsed.append(
+            DiscreteReceptor(
+                x_coord=rx,
+                y_coord=ry,
+                z_elev=z_elev,
+                z_hill=z_hill,
+                z_flag=z_flag,
+                label=label,
+            )
+        )
+    return parsed, errors
+
+
+def _parse_float_list(raw: Any, field_label: str) -> List[float]:
+    if raw is None:
+        raise ValueError(f"Missing required deposition parameter '{field_label}'.")
+    if isinstance(raw, str):
+        parts = [p.strip() for p in re.split(r"[,;\s]+", raw.strip()) if p.strip()]
+        if not parts:
+            raise ValueError(f"Deposition parameter '{field_label}' is blank.")
+        vals = [float(p) for p in parts]
+    elif isinstance(raw, (list, tuple)):
+        if not raw:
+            raise ValueError(f"Deposition parameter '{field_label}' is empty.")
+        vals = [float(v) for v in raw]
+    else:
+        raise ValueError(f"Deposition parameter '{field_label}' must be a list of numbers or comma-separated string.")
+    for v in vals:
+        if not math.isfinite(v):
+            raise ValueError(f"Deposition parameter '{field_label}' contains non-finite value {v!r}.")
+    return vals
+
+
+def parse_deposition_config(
+    deposition_config: Optional[Dict[str, Any]],
+    pollutant: str = "PM10",
+) -> Tuple[Dict[str, bool], Optional[ParticleDepositionParams], Optional[GasDepositionParams], List[str], List[str]]:
+    """Validate optional deposition settings without inventing scientific defaults.
+
+    Returns ``(flags, particle_params, gas_params, errors, warnings)``.
+    """
+    flags = {
+        "calculate_deposition": False,
+        "calculate_dry_deposition": False,
+        "calculate_wet_deposition": False,
+        "alpha": False,
+    }
+    errors: List[str] = []
+    warnings: List[str] = []
+    if not deposition_config:
+        return flags, None, None, errors, warnings
+
+    raw_outputs = deposition_config.get("deposition_outputs")
+    if raw_outputs is not None:
+        out_set = {str(o).strip().upper() for o in raw_outputs if str(o).strip()}
+        unknown = out_set - {"DEPOS", "DDEP", "WDEP"}
+        if unknown:
+            errors.append(f"Unknown deposition output option(s): {sorted(unknown)}. Allowed: DEPOS, DDEP, WDEP.")
+        flags["calculate_deposition"] = "DEPOS" in out_set
+        flags["calculate_dry_deposition"] = "DDEP" in out_set
+        flags["calculate_wet_deposition"] = "WDEP" in out_set
+    else:
+        flags["calculate_deposition"] = bool(deposition_config.get("calculate_deposition", False))
+        flags["calculate_dry_deposition"] = bool(deposition_config.get("calculate_dry_deposition", False))
+        flags["calculate_wet_deposition"] = bool(deposition_config.get("calculate_wet_deposition", False))
+
+    mode = str(deposition_config.get("mode", "NONE") or "NONE").strip().upper()
+    any_out = any((flags["calculate_deposition"], flags["calculate_dry_deposition"], flags["calculate_wet_deposition"]))
+
+    if mode == "NONE":
+        if any_out:
+            errors.append(
+                "Deposition output (DEPOS/DDEP/WDEP) is enabled, but deposition mode is 'NONE'. "
+                "Select 'PARTICLE' or 'GAS' and enter all required deposition parameters."
+            )
+        return flags, None, None, errors, warnings
+
+    if not any_out:
+        errors.append(
+            f"Deposition mode '{mode}' is selected, but no deposition output flag (DEPOS, DDEP, or WDEP) is checked."
+        )
+        return flags, None, None, errors, warnings
+
+    if mode == "PARTICLE":
+        try:
+            diams = _parse_float_list(deposition_config.get("diameters"), "diameters (PARTDIAM)")
+            fracs = _parse_float_list(deposition_config.get("mass_fractions"), "mass_fractions (MASSFRAX)")
+            dens = _parse_float_list(deposition_config.get("densities"), "densities (PARTDENS)")
+        except ValueError as exc:
+            errors.append(str(exc))
+            return flags, None, None, errors, warnings
+
+        if not (len(diams) == len(fracs) == len(dens)):
+            errors.append(
+                f"Particle deposition arrays must have the same length "
+                f"(got diameters={len(diams)}, mass_fractions={len(fracs)}, densities={len(dens)}; AERMOD E240)."
+            )
+            return flags, None, None, errors, warnings
+
+        conv_raw = deposition_config.get("diameter_convention")
+        conv = str(conv_raw).strip().lower() if conv_raw not in (None, "") else None
+        if conv not in (None, "stokes", "aerodynamic"):
+            errors.append(
+                f"Invalid diameter_convention {conv_raw!r}; expected 'stokes', 'aerodynamic', or blank."
+            )
+            return flags, None, None, errors, warnings
+
+        p_params = ParticleDepositionParams(
+            diameters=diams,
+            mass_fractions=fracs,
+            densities=dens,
+            diameter_convention=conv,
+        )
+        if conv == "aerodynamic" and any(r != 1.0 for r in dens):
+            warnings.append(
+                "Particle diameters are marked 'aerodynamic' with density != 1.0 g/cm³. "
+                "AERMOD reads PARTDIAM as Stokes physical diameter (density != 1.0 settles too fast)."
+            )
+        fsum = sum(fracs)
+        if fsum < 0.98 or fsum > 1.02:
+            warnings.append(
+                f"Particle MASSFRAX values sum to {fsum:.4f}, outside 1.0 ± 2% (AERMOD W330)."
+            )
+        return flags, p_params, None, errors, warnings
+
+    if mode == "GAS":
+        required = (
+            ("diffusivity", "Da (cm²/s)"),
+            ("diffusivity_water", "Dw (cm²/s)"),
+            ("cuticular_resistance", "rcl (s/cm)"),
+            ("henry_constant", "Henry (Pa·m³/mol)"),
+        )
+        parsed_gas: Dict[str, float] = {}
+        for key, label in required:
+            raw = deposition_config.get(key)
+            if is_blank_or_null(raw):
+                errors.append(f"Gas deposition (GASDEPOS) requires '{key}' ({label}).")
+                continue
+            try:
+                val = float(raw)
+                if not math.isfinite(val):
+                    raise ValueError("non-finite")
+                parsed_gas[key] = val
+            except (ValueError, TypeError):
+                errors.append(f"Gas deposition parameter '{key}' ({label}) must be a finite number (got {raw!r}).")
+        if errors:
+            return flags, None, None, errors, warnings
+
+        pol_clean = clean_pollutant_id(pollutant)
+        zero_ok = pol_clean in Validator.GASDEPOS_LOOKUP_POLLUTANTS
+        for key, label in required:
+            v = parsed_gas[key]
+            if v < 0.0 or (v == 0.0 and not zero_ok):
+                errors.append(
+                    f"Gas deposition '{key}' ({label}) must be > 0 (got {v}; AERMOD E380)"
+                    + ("" if zero_ok else "; 0 selects AERMOD built-in lookup only for HG0, HGII, TCDD, BAP, SO2, NO2.")
+                )
+        if errors:
+            return flags, None, None, errors, warnings
+        if any(parsed_gas[k] == 0.0 for k, _ in required):
+            warnings.append(
+                f"One or more GASDEPOS values are 0 for {pol_clean}; AERMOD will use built-in lookup values (W473)."
+            )
+        flags["alpha"] = True
+        warnings.append(
+            "Gas deposition (GASDEPOS) requires the non-DFAULT ALPHA option (AERMOD E198). "
+            "DFAULT has been disabled and ALPHA enabled."
+        )
+        return flags, None, GasDepositionParams(**parsed_gas), errors, warnings
+
+    errors.append(f"Unknown deposition mode {mode!r}; expected 'NONE', 'PARTICLE', or 'GAS'.")
+    return flags, None, None, errors, warnings
+
+
+def _build_road_sources(
+    sid: str,
+    pts: Sequence[Tuple[float, float]],
+    attrs: Dict[str, Any],
+    grp_field: Any,
+    total_rate: Optional[float],
+    calc_rate: float,
+    register_groups: Callable[[str, Any], None],
+    used_source_ids: Set[str],
+    append_source: Callable[[Any, str, Dict[str, Any]], None],
+    all_x: List[float],
+    all_y: List[float],
+) -> None:
+    """Create either LINE segment(s) or spaced VOLUME source(s) for a road polyline."""
+    road_mode = str(attrs.get("road_mode") or "LINE").strip().upper()
+    if road_mode not in ("LINE", "VOLUME"):
+        register_groups(sid, grp_field)
+        used_source_ids.add(sid)
+        dummy_x = pts[0][0] if pts else 0.0
+        dummy_y = pts[0][1] if pts else 0.0
+        src_obj = LineSource(
+            source_id=sid, x_start=dummy_x, y_start=dummy_y, x_end=dummy_x, y_end=dummy_y,
+            base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
+            release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
+            initial_lateral_dimension=1.0, initial_vertical_dimension=1.0, emission_rate=0.0,
+        )
+        src_obj._effective_rate = total_rate
+        src_obj._geom_error = f"Invalid road_mode '{road_mode}'. Expected 'LINE' or 'VOLUME'."
+        append_source(src_obj, sid, attrs)
+        return
+
+    if len(pts) < 2:
+        register_groups(sid, grp_field)
+        dummy_x = pts[0][0] if pts else 0.0
+        dummy_y = pts[0][1] if pts else 0.0
+        src_obj = LineSource(
+            source_id=sid,
+            x_start=dummy_x,
+            y_start=dummy_y,
+            x_end=dummy_x,
+            y_end=dummy_y,
+            base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
+            release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
+            initial_lateral_dimension=0.0,
+            initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
+            emission_rate=0.0,
+        )
+        src_obj._effective_rate = total_rate
+        src_obj._geom_error = "Line has fewer than 2 distinct vertices (zero length or all duplicate vertices)."
+        append_source(src_obj, sid, attrs)
+        return
+
+    for px, py in pts:
+        all_x.append(px)
+        all_y.append(py)
+
+    base_elev = float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0
+    rel_h = float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0
+    init_sz = float(attrs.get("init_sz", 1.0)) if attrs.get("init_sz") is not None else 0.0
+    init_sy = float(attrs.get("init_sy", 0.0)) if attrs.get("init_sy") is not None else 0.0
+
+    if road_mode == "VOLUME":
+        raw_spacing = attrs.get("vol_spacing")
+        if raw_spacing is None or float(raw_spacing) <= 0.0:
+            register_groups(sid, grp_field)
+            used_source_ids.add(sid)
+            src_obj = VolumeSource(
+                source_id=sid,
+                x_coord=pts[0][0],
+                y_coord=pts[0][1],
+                base_elevation=base_elev,
+                release_height=rel_h,
+                initial_lateral_dimension=init_sy if init_sy > 0 else 1.0,
+                initial_vertical_dimension=init_sz if init_sz > 0 else 1.0,
+                emission_rate=0.0,
+            )
+            src_obj._effective_rate = total_rate
+            src_obj._geom_error = (
+                "VOLUME road mode requires a positive 'vol_spacing' (m). "
+                "Specify center-to-center volume spacing explicitly."
+            )
+            append_source(src_obj, sid, attrs)
+            return
+
+        centers = _sample_polyline_points(pts, float(raw_spacing))
+        n_vols = len(centers)
+        vol_rate = calc_rate / n_vols  # VolumeSource takes g/s directly; sum equals total_rate
+        vol_eff_rate = (total_rate / n_vols) if total_rate is not None else None
+        for idx_v, (cx, cy) in enumerate(centers, start=1):
+            vol_id = _generate_segment_id(sid, idx_v, used_source_ids)
+            register_groups(vol_id, grp_field)
+            all_x.append(cx)
+            all_y.append(cy)
+            src_obj = VolumeSource(
+                source_id=vol_id,
+                x_coord=cx,
+                y_coord=cy,
+                base_elevation=base_elev,
+                release_height=rel_h,
+                initial_lateral_dimension=init_sy,
+                initial_vertical_dimension=init_sz,
+                emission_rate=vol_rate,
+            )
+            src_obj._effective_rate = vol_eff_rate
+            src_obj._raw_init_sy = attrs.get("init_sy")
+            src_obj._raw_init_sz = attrs.get("init_sz")
+            append_source(src_obj, sid, attrs)
+        return
+
+    # Default LINE mode: divide emissions proportionally by segment length
+    seg_lengths = [math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1)]
+    total_length = max(1.0, sum(seg_lengths))
+    width = max(0.1, float(attrs.get("width_m", 10.0)))
+    line_area = max(1.0, total_length * width)
+    line_rate = calc_rate / line_area  # g/(s·m²)
+
+    if len(pts) == 2:
+        register_groups(sid, grp_field)
+        used_source_ids.add(sid)
+        src_obj = LineSource(
+            source_id=sid,
+            x_start=pts[0][0],
+            y_start=pts[0][1],
+            x_end=pts[1][0],
+            y_end=pts[1][1],
+            base_elevation=base_elev,
+            release_height=rel_h,
+            initial_lateral_dimension=width,
+            initial_vertical_dimension=init_sz,
+            emission_rate=line_rate,
+        )
+        src_obj._effective_rate = total_rate
+        append_source(src_obj, sid, attrs)
+    else:
+        for i in range(len(pts) - 1):
+            seg_id = _generate_segment_id(sid, i + 1, used_source_ids)
+            register_groups(seg_id, grp_field)
+            seg_len = seg_lengths[i]
+            seg_eff_rate = total_rate * (seg_len / total_length) if total_rate is not None else None
+            src_obj = LineSource(
+                source_id=seg_id,
+                x_start=pts[i][0],
+                y_start=pts[i][1],
+                x_end=pts[i + 1][0],
+                y_end=pts[i + 1][1],
+                base_elevation=base_elev,
+                release_height=rel_h,
+                initial_lateral_dimension=width,
+                initial_vertical_dimension=init_sz,
+                emission_rate=line_rate,
+            )
+            src_obj._effective_rate = seg_eff_rate
+            append_source(src_obj, sid, attrs)
+
+
+def _build_openpit_source(
+    sid: str,
+    attrs: Dict[str, Any],
+    total_rate: Optional[float],
+    calc_rate: float,
+    poly_pts: Optional[Sequence[Tuple[float, float]]],
+    center_xy: Optional[Tuple[float, float]],
+    sw_xy: Optional[Tuple[float, float]],
+    x_dim_in: Optional[float],
+    y_dim_in: Optional[float],
+    all_x: List[float],
+    all_y: List[float],
+) -> OpenPitSource:
+    """Build an OpenPitSource, fitting a rotated rectangle from polygon vertices when provided."""
+    explicit_angle = attrs.get("angle")
+    angle_deg = 0.0
+    if poly_pts and len(poly_pts) >= 3:
+        fit = fit_rotated_openpit(poly_pts)
+        x_sw = float(fit["x_sw"])
+        y_sw = float(fit["y_sw"])
+        x_dim = max(10.0, float(fit["x_dimension"]))
+        y_dim = max(10.0, float(fit["y_dimension"]))
+        angle_deg = float(fit["angle"])
+    elif sw_xy is not None:
+        x_sw, y_sw = float(sw_xy[0]), float(sw_xy[1])
+        x_dim = max(10.0, float(x_dim_in if x_dim_in is not None else 100.0))
+        y_dim = max(10.0, float(y_dim_in if y_dim_in is not None else 100.0))
+        angle_deg = normalize_openpit_angle(float(explicit_angle)) if explicit_angle is not None else 0.0
+    else:
+        cx, cy = center_xy if center_xy is not None else (0.0, 0.0)
+        x_dim = max(10.0, float(x_dim_in if x_dim_in is not None else 100.0))
+        y_dim = max(10.0, float(y_dim_in if y_dim_in is not None else 100.0))
+        angle_deg = normalize_openpit_angle(float(explicit_angle)) if explicit_angle is not None else 0.0
+        rad = math.radians(angle_deg)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+        # Convert center to SW corner in AERMOD's rotated frame
+        x_sw = cx - (x_dim / 2.0) * cos_a - (y_dim / 2.0) * sin_a
+        y_sw = cy + (x_dim / 2.0) * sin_a - (y_dim / 2.0) * cos_a
+
+    corners = openpit_corners_from_params(x_sw, y_sw, x_dim, y_dim, angle_deg)
+    for px, py in corners:
+        all_x.append(px)
+        all_y.append(py)
+
+    pit_area = max(1.0, x_dim * y_dim)
+    pit_rate = calc_rate / pit_area  # g/(s·m²)
+    depth = max(0.1, float(attrs.get("pit_depth", 10.0)))
+    vol = x_dim * y_dim * depth
+
+    src_obj = OpenPitSource(
+        source_id=sid,
+        x_coord=x_sw,
+        y_coord=y_sw,
+        base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
+        emission_rate=pit_rate,
+        release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
+        x_dimension=x_dim,
+        y_dimension=y_dim,
+        pit_volume=vol,
+        angle=angle_deg,
+    )
+    src_obj._effective_rate = total_rate
+    return src_obj
+
+
 def _normalize_sources(
     sources_data: Any,
     pollutant: str = "PM10",
@@ -308,7 +807,8 @@ def _normalize_sources(
     """Convert input sources dictionary or GeoJSON FeatureCollection to pyaermod sources.
 
     Converts total mass emission rates (g/s) to area-normalized rates (g/(s·m²))
-    for LINE, AREAPOLY, and OPENPIT sources. Sets SW corner for OPENPIT.
+    for LINE, AREAPOLY, and OPENPIT sources. Fits rotated rectangles for OPENPIT
+    polygons and supports ``road_mode='VOLUME'`` for LINE sources.
     Never invents dummy sources if input is empty.
 
     Returns:
@@ -345,6 +845,8 @@ def _normalize_sources(
             props = feat.get("properties", {})
 
             stype = str(props.get("source_type", "")).upper()
+            if stype == "RECEPTOR":
+                continue
             if not stype:
                 if gtype == "Point":
                     stype = "POINT"
@@ -371,7 +873,7 @@ def _normalize_sources(
                     x_coord=x,
                     y_coord=y,
                     base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
-                    emission_rate=calc_rate,  # Point sources use g/s directly
+                    emission_rate=calc_rate,
                     stack_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
                     stack_temp=float(attrs["temp_k"]) if attrs.get("temp_k") is not None else 0.0,
                     exit_velocity=float(attrs["exit_vel"]) if attrs.get("exit_vel") is not None else 0.0,
@@ -387,77 +889,13 @@ def _normalize_sources(
             elif stype == "LINE" and coords:
                 raw_pts = [(float(p[0]), float(p[1])) for p in (coords if gtype == "LineString" else coords[0])]
                 pts = _filter_duplicate_vertices(raw_pts)
-                if len(pts) < 2:
-                    _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
-                    dummy_x = pts[0][0] if pts else 0.0
-                    dummy_y = pts[0][1] if pts else 0.0
-                    src_obj = LineSource(
-                        source_id=sid,
-                        x_start=dummy_x,
-                        y_start=dummy_y,
-                        x_end=dummy_x,
-                        y_end=dummy_y,
-                        base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
-                        release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
-                        initial_lateral_dimension=0.0,
-                        initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
-                        emission_rate=0.0,
-                    )
-                    src_obj._effective_rate = total_rate
-                    src_obj._geom_error = "Line has fewer than 2 distinct vertices (zero length or all duplicate vertices)."
-                    _append_source(src_obj, sid, attrs)
-                    continue
-
-                for px, py in pts:
-                    all_x.append(px)
-                    all_y.append(py)
-
-                # Multi-segment line calculation: divide emissions proportionally by segment length
-                seg_lengths = [math.hypot(pts[i+1][0] - pts[i][0], pts[i+1][1] - pts[i][1]) for i in range(len(pts) - 1)]
-                total_length = max(1.0, sum(seg_lengths))
-                width = max(0.1, float(attrs.get("width_m", 10.0)))
-                line_area = max(1.0, total_length * width)
-                # Convert total g/s to area-normalized rate g/(s·m²)
-                line_rate = calc_rate / line_area
-
-                if len(pts) == 2:
-                    _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
-                    used_source_ids.add(sid)
-                    src_obj = LineSource(
-                        source_id=sid,
-                        x_start=pts[0][0],
-                        y_start=pts[0][1],
-                        x_end=pts[1][0],
-                        y_end=pts[1][1],
-                        base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
-                        release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
-                        initial_lateral_dimension=width,  # Road width (meters) for SRCPARAM field 3
-                        initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),  # Initial sigma-z (meters)
-                        emission_rate=line_rate,  # g/(s·m²)
-                    )
-                    src_obj._effective_rate = total_rate
-                    _append_source(src_obj, sid, attrs)
-                else:
-                    # Write one LINE source per segment with proportional emission rate
-                    for i in range(len(pts) - 1):
-                        seg_id = _generate_segment_id(sid, i + 1, used_source_ids)
-                        _register_groups(seg_id, attrs.get("src_group", props.get("src_group", "ALL")))
-                        seg_len = seg_lengths[i]
-                        seg_eff_rate = total_rate * (seg_len / total_length) if total_rate is not None else None
-                        src_obj = LineSource(
-                            source_id=seg_id,
-                            x_start=pts[i][0],
-                            y_start=pts[i][1],
-                            x_end=pts[i+1][0],
-                            y_end=pts[i+1][1],
-                            base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
-                            release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
-                            initial_lateral_dimension=width,
-                            initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
-                            emission_rate=line_rate,
-                        )
-                        src_obj._effective_rate = seg_eff_rate
-                        _append_source(src_obj, sid, attrs)
+                _build_road_sources(
+                    sid=sid, pts=pts, attrs=attrs,
+                    grp_field=attrs.get("src_group", props.get("src_group", "ALL")),
+                    total_rate=total_rate, calc_rate=calc_rate,
+                    register_groups=_register_groups, used_source_ids=used_source_ids,
+                    append_source=_append_source, all_x=all_x, all_y=all_y,
+                )
 
             elif stype == "AREAPOLY" and gtype == "Polygon" and coords:
                 _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
@@ -472,7 +910,7 @@ def _normalize_sources(
 
                 poly_area = _polygon_area(verts)
                 area_norm = max(1.0, poly_area)
-                area_rate = calc_rate / area_norm  # g/(s·m²)
+                area_rate = calc_rate / area_norm
 
                 src_obj = AreaPolySource(
                     source_id=sid,
@@ -480,7 +918,7 @@ def _normalize_sources(
                     base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
                     release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
                     initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
-                    emission_rate=area_rate,  # g/(s·m²)
+                    emission_rate=area_rate,
                 )
                 src_obj._effective_rate = total_rate
                 _append_source(src_obj, sid, attrs)
@@ -488,42 +926,15 @@ def _normalize_sources(
             elif stype == "OPENPIT":
                 _register_groups(sid, attrs.get("src_group", props.get("src_group", "ALL")))
                 used_source_ids.add(sid)
-                if gtype == "Polygon" and coords:
-                    ring = coords[0]
-                    xs = [float(pt[0]) for pt in ring]
-                    ys = [float(pt[1]) for pt in ring]
-                    x_sw = float(min(xs))
-                    y_sw = float(min(ys))
-                    x_dim = max(10.0, float(max(xs) - min(xs)))
-                    y_dim = max(10.0, float(max(ys) - min(ys)))
-                else:
-                    x_val = float(coords[0]) if coords else 0.0
-                    y_val = float(coords[1]) if coords else 0.0
-                    x_dim = 100.0
-                    y_dim = 100.0
-                    x_sw = x_val - x_dim / 2.0
-                    y_sw = y_val - y_dim / 2.0
-
-                all_x.extend([x_sw, x_sw + x_dim])
-                all_y.extend([y_sw, y_sw + y_dim])
-                pit_area = max(1.0, x_dim * y_dim)
-                pit_rate = calc_rate / pit_area  # g/(s·m²)
-                depth = max(0.1, float(attrs.get("pit_depth", 10.0)))
-                vol = x_dim * y_dim * depth
-
-                src_obj = OpenPitSource(
-                    source_id=sid,
-                    x_coord=x_sw,
-                    y_coord=y_sw,
-                    base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
-                    emission_rate=pit_rate,  # g/(s·m²)
-                    release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
-                    x_dimension=x_dim,
-                    y_dimension=y_dim,
-                    pit_volume=vol,
-                    angle=0.0,
+                poly_pts = [(float(pt[0]), float(pt[1])) for pt in coords[0]] if (gtype == "Polygon" and coords) else None
+                center_xy = (float(coords[0]), float(coords[1])) if (poly_pts is None and coords) else None
+                src_obj = _build_openpit_source(
+                    sid=sid, attrs=attrs, total_rate=total_rate, calc_rate=calc_rate,
+                    poly_pts=poly_pts, center_xy=center_xy, sw_xy=None,
+                    x_dim_in=props.get("x_dimension", props.get("x_dim")),
+                    y_dim_in=props.get("y_dimension", props.get("y_dim")),
+                    all_x=all_x, all_y=all_y,
                 )
-                src_obj._effective_rate = total_rate
                 _append_source(src_obj, sid, attrs)
 
     # Case 2: Standard dictionary keyed by source types
@@ -577,75 +988,13 @@ def _normalize_sources(
                         raw_pts = [(xs, ys), (xe, ye)]
 
                     pts = _filter_duplicate_vertices(raw_pts)
-                    if len(pts) < 2:
-                        _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
-                        dummy_x = pts[0][0] if pts else 0.0
-                        dummy_y = pts[0][1] if pts else 0.0
-                        src_obj = LineSource(
-                            source_id=sid,
-                            x_start=dummy_x,
-                            y_start=dummy_y,
-                            x_end=dummy_x,
-                            y_end=dummy_y,
-                            base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
-                            release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
-                            initial_lateral_dimension=0.0,
-                            initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
-                            emission_rate=0.0,
-                        )
-                        src_obj._effective_rate = total_rate
-                        src_obj._geom_error = "Line has fewer than 2 distinct vertices (zero length or all duplicate vertices)."
-                        _append_source(src_obj, sid, attrs)
-                        continue
-
-                    for px, py in pts:
-                        all_x.append(px)
-                        all_y.append(py)
-
-                    seg_lengths = [math.hypot(pts[i+1][0] - pts[i][0], pts[i+1][1] - pts[i][1]) for i in range(len(pts) - 1)]
-                    total_length = max(1.0, sum(seg_lengths))
-                    width = max(0.1, float(attrs.get("width_m", 10.0)))
-                    line_area = max(1.0, total_length * width)
-                    line_rate = calc_rate / line_area  # g/(s·m²)
-
-                    if len(pts) == 2:
-                        _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
-                        used_source_ids.add(sid)
-                        src_obj = LineSource(
-                            source_id=sid,
-                            x_start=pts[0][0],
-                            y_start=pts[0][1],
-                            x_end=pts[1][0],
-                            y_end=pts[1][1],
-                            base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
-                            release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
-                            initial_lateral_dimension=width,  # Road width (meters)
-                            initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
-                            emission_rate=line_rate,  # g/(s·m²)
-                        )
-                        src_obj._effective_rate = total_rate
-                        _append_source(src_obj, sid, attrs)
-                    else:
-                        # Write one LINE source per segment with proportional emission rate
-                        for i in range(len(pts) - 1):
-                            seg_id = _generate_segment_id(sid, i + 1, used_source_ids)
-                            _register_groups(seg_id, attrs.get("src_group", item.get("src_group", "ALL")))
-                            seg_len = seg_lengths[i]
-                            seg_eff = total_rate * (seg_len / total_length) if total_rate is not None else None
-                            src_obj = LineSource(
-                                source_id=seg_id,
-                                x_start=pts[i][0],
-                                y_start=pts[i][1],
-                                x_end=pts[i+1][0],
-                                y_end=pts[i+1][1],
-                                base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
-                                release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
-                                initial_lateral_dimension=width,
-                                initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
-                                emission_rate=line_rate,
-                            )
-                            src_obj._effective_rate = seg_eff
-                            _append_source(src_obj, sid, attrs)
+                    _build_road_sources(
+                        sid=sid, pts=pts, attrs=attrs,
+                        grp_field=attrs.get("src_group", item.get("src_group", "ALL")),
+                        total_rate=total_rate, calc_rate=calc_rate,
+                        register_groups=_register_groups, used_source_ids=used_source_ids,
+                        append_source=_append_source, all_x=all_x, all_y=all_y,
+                    )
 
                 elif stype == "AREAPOLY":
                     _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
@@ -670,7 +1019,7 @@ def _normalize_sources(
 
                     poly_area = _polygon_area(verts)
                     area_norm = max(1.0, poly_area)
-                    area_rate = calc_rate / area_norm  # g/(s·m²)
+                    area_rate = calc_rate / area_norm
 
                     src_obj = AreaPolySource(
                         source_id=sid,
@@ -678,7 +1027,7 @@ def _normalize_sources(
                         base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
                         release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
                         initial_vertical_dimension=float(attrs.get("init_sz", 1.0)),
-                        emission_rate=area_rate,  # g/(s·m²)
+                        emission_rate=area_rate,
                     )
                     src_obj._effective_rate = total_rate
                     _append_source(src_obj, sid, attrs)
@@ -686,49 +1035,20 @@ def _normalize_sources(
                 elif stype == "OPENPIT":
                     _register_groups(sid, attrs.get("src_group", item.get("src_group", "ALL")))
                     used_source_ids.add(sid)
-                    poly_pts = item.get("polygon") or item.get("coordinates")
-                    if poly_pts:
-                        xs_pit = [float(p[0]) for p in poly_pts]
-                        ys_pit = [float(p[1]) for p in poly_pts]
-                        x_sw = min(xs_pit)
-                        y_sw = min(ys_pit)
-                        x_dim = max(10.0, max(xs_pit) - min(xs_pit))
-                        y_dim = max(10.0, max(ys_pit) - min(ys_pit))
-                    elif "x_sw" in item and "y_sw" in item:
-                        x_sw = float(item["x_sw"])
-                        y_sw = float(item["y_sw"])
-                        x_dim = max(10.0, float(item.get("x_dimension", item.get("x_dim", 100.0))))
-                        y_dim = max(10.0, float(item.get("y_dimension", item.get("y_dim", 100.0))))
-                    else:
-                        x_val = float(item.get("x", item.get("easting", 0.0)))
-                        y_val = float(item.get("y", item.get("northing", 0.0)))
-                        x_dim = max(10.0, float(item.get("x_dimension", item.get("x_dim", 100.0))))
-                        y_dim = max(10.0, float(item.get("y_dimension", item.get("y_dim", 100.0))))
-                        # Convert center coordinate to south-west corner as required by AERMOD
-                        x_sw = x_val - x_dim / 2.0
-                        y_sw = y_val - y_dim / 2.0
-
-                    all_x.extend([x_sw, x_sw + x_dim])
-                    all_y.extend([y_sw, y_sw + y_dim])
-
-                    pit_area = max(1.0, x_dim * y_dim)
-                    pit_rate = calc_rate / pit_area  # g/(s·m²)
-                    depth = max(0.1, float(attrs.get("pit_depth", 10.0)))
-                    vol = x_dim * y_dim * depth
-
-                    src_obj = OpenPitSource(
-                        source_id=sid,
-                        x_coord=x_sw,
-                        y_coord=y_sw,
-                        base_elevation=float(attrs["base_elev"]) if attrs.get("base_elev") is not None else 0.0,
-                        emission_rate=pit_rate,  # g/(s·m²)
-                        release_height=float(attrs["release_h"]) if attrs.get("release_h") is not None else 0.0,
-                        x_dimension=x_dim,
-                        y_dimension=y_dim,
-                        pit_volume=vol,
-                        angle=0.0,
+                    poly_pts_raw = item.get("vertices") or item.get("polygon") or item.get("coordinates")
+                    poly_pts = [(float(p[0]), float(p[1])) for p in poly_pts_raw] if poly_pts_raw else None
+                    sw_xy = (float(item["x_sw"]), float(item["y_sw"])) if (poly_pts is None and "x_sw" in item and "y_sw" in item) else None
+                    center_xy = (
+                        float(item.get("x", item.get("easting", 0.0))),
+                        float(item.get("y", item.get("northing", 0.0))),
+                    ) if (poly_pts is None and sw_xy is None) else None
+                    src_obj = _build_openpit_source(
+                        sid=sid, attrs=attrs, total_rate=total_rate, calc_rate=calc_rate,
+                        poly_pts=poly_pts, center_xy=center_xy, sw_xy=sw_xy,
+                        x_dim_in=item.get("x_dimension", item.get("x_dim")),
+                        y_dim_in=item.get("y_dimension", item.get("y_dim")),
+                        all_x=all_x, all_y=all_y,
                     )
-                    src_obj._effective_rate = total_rate
                     _append_source(src_obj, sid, attrs)
 
     if not pyaermod_sources:
@@ -761,6 +1081,8 @@ def _find_duplicate_source_ids(sources_data: Any) -> List[str]:
             gtype = geom.get("type", "")
             props = feat.get("properties", {})
             stype = str(props.get("source_type", "")).upper()
+            if stype == "RECEPTOR":
+                continue
             if not stype:
                 if gtype == "Point":
                     stype = "POINT"
@@ -790,6 +1112,8 @@ def validate_aermod_pre_run(
     pfl_path: Optional[Union[str, Path]] = None,
     pollutant: str = "PM10",
     avg_time: Union[int, str] = 24,
+    discrete_receptors: Optional[Sequence[Any]] = None,
+    deposition_config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, List[str], List[str]]:
     """Perform pre-run validation checks on model inputs before invoking aermod.exe.
 
@@ -801,6 +1125,9 @@ def validate_aermod_pre_run(
     - Non-positive or missing stack release heights (release_h <= 0)
     - Missing or invalid stack temperature, velocity, or diameter
     - Negative emission rates
+    - VOLUME road parameters (vol_spacing, init_sy, init_sz)
+    - Discrete receptor coordinates and flagpole heights
+    - Optional particle/gas deposition configuration
     - Invalid or empty surface (.sfc) or profile (.pfl) file paths
     - pyaermod Project Validator rules
     """
@@ -839,6 +1166,15 @@ def validate_aermod_pre_run(
             f"Duplicate source ID '{dup_sid}': Every source must have a unique source_id "
             f"(case-insensitive) before running AERMOD."
         )
+
+    # 3b. Discrete receptors check
+    disc_recs, rec_errs = _normalize_discrete_receptors(sources_data, discrete_receptors=discrete_receptors)
+    errors.extend(rec_errs)
+
+    # 3c. Deposition configuration check
+    dep_flags, p_dep, g_dep, dep_errs, dep_warns = parse_deposition_config(deposition_config, pollutant=pollutant)
+    errors.extend(dep_errs)
+    warnings.extend(dep_warns)
 
     # 4. Source inventory checks
     pyaermod_sources, bbox, _ = _normalize_sources(sources_data, pollutant=pollutant)
@@ -920,11 +1256,20 @@ def validate_aermod_pre_run(
             if w <= 0 and not geom_err:
                 errors.append(f"Line Source '{sid}': Width must be > 0 m (got {w} m).")
 
+        elif isinstance(src, VolumeSource):
+            if not geom_err:
+                if src.initial_lateral_dimension <= 0:
+                    errors.append(f"Volume Source '{sid}': Initial lateral dimension (init_sy) must be > 0 m (got {src.initial_lateral_dimension}).")
+                if src.initial_vertical_dimension <= 0:
+                    errors.append(f"Volume Source '{sid}': Initial vertical dimension (init_sz) must be > 0 m (got {src.initial_vertical_dimension}).")
+
         elif isinstance(src, OpenPitSource):
             if src.x_dimension <= 0 or src.y_dimension <= 0:
                 errors.append(f"Open Pit Source '{sid}': Pit dimensions must be > 0 m.")
             if src.effective_depth <= 0:
                 errors.append(f"Open Pit Source '{sid}': Pit depth must be > 0 m.")
+            if abs(src.angle) > 180.0:
+                errors.append(f"Open Pit Source '{sid}': Rotation angle ({src.angle} deg) must be between -180 and 180 degrees.")
 
     # Return immediately if fundamental pre-run errors detected
     if errors:
@@ -933,9 +1278,29 @@ def validate_aermod_pre_run(
     # 4. pyaermod built-in validator
     try:
         pol_id = clean_pollutant_id(pollutant)
-        cp = ControlPathway("Validation Check", pollutant_id=pol_id, averaging_periods=[str(avg_time)], regulatory_default=False)
-        sp = SourcePathway(sources=pyaermod_sources)
-        rp = ReceptorPathway(cartesian_grids=[CartesianGrid("VGRID", bbox[0], 2, 100, bbox[1], 2, 100)])
+        val_sources = []
+        for s in pyaermod_sources:
+            s_copy = copy.copy(s)
+            if p_dep is not None:
+                s_copy.particle_deposition = copy.deepcopy(p_dep)
+            if g_dep is not None:
+                s_copy.gas_deposition = copy.deepcopy(g_dep)
+            val_sources.append(s_copy)
+        cp = ControlPathway(
+            "Validation Check",
+            pollutant_id=pol_id,
+            averaging_periods=[str(avg_time)],
+            regulatory_default=False,
+            calculate_deposition=dep_flags["calculate_deposition"],
+            calculate_dry_deposition=dep_flags["calculate_dry_deposition"],
+            calculate_wet_deposition=dep_flags["calculate_wet_deposition"],
+            alpha=dep_flags["alpha"],
+        )
+        sp = SourcePathway(sources=val_sources)
+        rp = ReceptorPathway(
+            cartesian_grids=[CartesianGrid("VGRID", bbox[0], 2, 100, bbox[1], 2, 100)],
+            discrete_receptors=disc_recs,
+        )
         mp = MeteorologyPathway("dummy.sfc", "dummy.pfl")
         op = OutputPathway()
         proj = AERMODProject(control=cp, sources=sp, receptors=rp, meteorology=mp, output=op)
@@ -1012,15 +1377,35 @@ def build_aermod_project(
     sfc_path_for_period: Optional[Union[str, Path]] = None,
     surface_station_id: Optional[int] = None,
     upper_air_station_id: Optional[int] = None,
+    discrete_receptors: Optional[Sequence[Any]] = None,
+    deposition_config: Optional[Dict[str, Any]] = None,
 ) -> AERMODProject:
-    """Build a 5-pathway AERMODProject shared by AERMAP (Phase 2) and AERMOD.
+    """Build a 5-pathway AERMODProject shared by AERMAP and AERMOD.
 
     Defaults to EPA regulatory default options (DFAULT) and ELEVATED terrain.
     When ``start_year`` is omitted, reads the starting year directly from the
     surface file via ``pyaermod.aermet.read_surface_period`` (never guesses).
+    Supports optional discrete receptors (``DISCCART``), rotated ``OPENPIT``
+    polygons, ``VOLUME`` road mode, and particle/gas deposition.
     """
     pyaermod_sources, bbox, group_mapping = _normalize_sources(sources_data, pollutant=pollutant)
     min_x, min_y, max_x, max_y = bbox
+
+    disc_recs, rec_errs = _normalize_discrete_receptors(sources_data, discrete_receptors=discrete_receptors)
+    if rec_errs:
+        raise ValueError("; ".join(rec_errs))
+
+    dep_flags, p_dep, g_dep, dep_errs, _ = parse_deposition_config(deposition_config, pollutant=pollutant)
+    if dep_errs:
+        raise ValueError("; ".join(dep_errs))
+
+    # Attach deposition parameters to each source if configured
+    if p_dep is not None or g_dep is not None:
+        for src_obj in pyaermod_sources:
+            if p_dep is not None:
+                src_obj.particle_deposition = copy.deepcopy(p_dep)
+            if g_dep is not None:
+                src_obj.gas_deposition = copy.deepcopy(g_dep)
 
     # 1. Control Pathway
     pollutant_clean = clean_pollutant_id(pollutant)
@@ -1029,9 +1414,8 @@ def build_aermod_project(
     if terrain_clean not in ("ELEVATED", "FLAT", "FLATSRCS"):
         raise ValueError(f"Unsupported terrain_type {terrain_type!r}; choose 'ELEVATED' or 'FLAT'.")
 
-    # AERMOD drops FLAT under DFAULT (W206) and runs in elevated terrain.
-    # Disable DFAULT automatically when FLAT/FLATSRCS is explicitly requested.
-    effective_dfault = bool(regulatory_default) and terrain_clean == "ELEVATED"
+    # AERMOD drops FLAT under DFAULT (W206) and requires non-DFAULT ALPHA for GASDEPOS (E198).
+    effective_dfault = bool(regulatory_default) and terrain_clean == "ELEVATED" and not dep_flags["alpha"]
 
     cp = ControlPathway(
         title_one=title,
@@ -1039,6 +1423,10 @@ def build_aermod_project(
         averaging_periods=[avg_str],
         terrain_type=terrain_clean,
         regulatory_default=effective_dfault,
+        calculate_deposition=dep_flags["calculate_deposition"],
+        calculate_dry_deposition=dep_flags["calculate_dry_deposition"],
+        calculate_wet_deposition=dep_flags["calculate_wet_deposition"],
+        alpha=dep_flags["alpha"],
     )
 
     # 2. Source Pathway (with SRCGROUP definitions)
@@ -1069,7 +1457,7 @@ def build_aermod_project(
         y_num=y_num,
         y_delta=grid_spacing,
     )
-    rp = ReceptorPathway(cartesian_grids=[grid])
+    rp = ReceptorPathway(cartesian_grids=[grid], discrete_receptors=disc_recs)
 
     # 4. Meteorology Pathway (period & station IDs via pyaermod.aermet.read_surface_period)
     sf_id = surface_station_id
@@ -1135,6 +1523,8 @@ def generate_aermod_inp(
     title: str = "AERMOD Dispersion Run",
     start_year: Optional[int] = None,
     sfc_path_for_period: Optional[Union[str, Path]] = None,
+    discrete_receptors: Optional[Sequence[Any]] = None,
+    deposition_config: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Generate a validated 5-pathway AERMOD input (.inp) string with Source Groups."""
     project = build_aermod_project(
@@ -1150,6 +1540,8 @@ def generate_aermod_inp(
         title=title,
         start_year=start_year,
         sfc_path_for_period=sfc_path_for_period,
+        discrete_receptors=discrete_receptors,
+        deposition_config=deposition_config,
     )
     return project.to_aermod_input()
 
@@ -1320,6 +1712,8 @@ def run_aermod_pipeline(
     dem_margin_m: float = 0.0,
     nad_grids_dir: Optional[str] = None,
     confirm_openpit_rectangles: bool = True,
+    discrete_receptors: Optional[Sequence[Any]] = None,
+    deposition_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute AERMAP (when ELEVATED) and AERMOD via pyaermod in a fresh empty subfolder.
 
@@ -1356,6 +1750,8 @@ def run_aermod_pipeline(
                 dem_margin_m=dem_margin_m,
                 nad_grids_dir=nad_grids_dir,
                 confirm_openpit_rectangles=confirm_openpit_rectangles,
+                discrete_receptors=discrete_receptors,
+                deposition_config=deposition_config,
             )
         elif len(pollutant) == 1:
             pollutant = pollutant[0]
@@ -1368,6 +1764,7 @@ def run_aermod_pipeline(
     non_default_options: List[str] = []
     warnings: List[str] = []
     effective_dfault = bool(regulatory_default)
+    dep_flags_preview, _, _, _, _ = parse_deposition_config(deposition_config, pollutant=str(pollutant))
     if terrain_clean in ("FLAT", "FLATSRCS"):
         non_default_options.append(f"Terrain: {terrain_clean} (explicitly selected by user)")
         if effective_dfault:
@@ -1377,7 +1774,12 @@ def run_aermod_pipeline(
                 "AERMOD ignores FLAT under DFAULT (warning W206) and runs in elevated terrain."
             )
             non_default_options.append("DFAULT disabled (required for FLAT terrain)")
-    elif not effective_dfault:
+    if dep_flags_preview["alpha"]:
+        non_default_options.append("ALPHA enabled (required for GASDEPOS)")
+        if effective_dfault:
+            effective_dfault = False
+            non_default_options.append("DFAULT disabled (required for ALPHA / GASDEPOS)")
+    if not effective_dfault and not any("DFAULT disabled" in opt for opt in non_default_options):
         non_default_options.append("DFAULT disabled (non-default options)")
     regulatory_default = effective_dfault
     errors: List[str] = []
@@ -1395,6 +1797,8 @@ def run_aermod_pipeline(
         pfl_path=pfl_path,
         pollutant=str(pollutant),
         avg_time=avg_time,
+        discrete_receptors=discrete_receptors,
+        deposition_config=deposition_config,
     )
     warnings.extend(pre_warnings)
     if not is_valid:
@@ -1409,13 +1813,14 @@ def run_aermod_pipeline(
     if non_rect_pits:
         for pit in non_rect_pits:
             warnings.append(
-                f"OPENPIT '{pit['source_id']}' is not an axis-aligned rectangle; AERMOD will model "
-                f"rectangle SW=({pit['modeled_x_sw']:.1f}, {pit['modeled_y_sw']:.1f}), "
-                f"size={pit['modeled_x_dimension']:.1f} x {pit['modeled_y_dimension']:.1f} m."
+                f"OPENPIT '{pit['source_id']}' is not rectangular (area diff {pit['area_diff_pct']:.2f}%); "
+                f"AERMOD will model rotated rectangle SW=({pit['modeled_x_sw']:.1f}, {pit['modeled_y_sw']:.1f}), "
+                f"size={pit['modeled_x_dimension']:.1f} x {pit['modeled_y_dimension']:.1f} m, "
+                f"angle={pit['modeled_angle']:.2f} deg."
             )
         if not confirm_openpit_rectangles:
             errors.append(
-                "One or more OPENPIT polygons are not rectangles. Please confirm the modeled bounding rectangle(s)."
+                "One or more OPENPIT polygons are not rectangles. Please confirm the modeled rectangle(s)."
             )
             return _base_result(
                 base_out, warnings, errors, terrain_clean, regulatory_default, non_default_options,
@@ -1543,6 +1948,8 @@ def run_aermod_pipeline(
                 "grid_radius": float(grid_radius),
                 "base_elev_choices": base_elev_choices,
                 "dem_margin_m": float(dem_margin_m),
+                "deposition_config": deposition_config,
+                "discrete_receptor_count": len(_normalize_discrete_receptors(sources_geojson_dict, discrete_receptors)[0]),
             },
             input_files=rec_inputs,
             surface_char_source=None,
@@ -1578,6 +1985,8 @@ def run_aermod_pipeline(
             terrain_type=terrain_clean,
             regulatory_default=regulatory_default,
             sfc_path_for_period=dest_sfc,
+            discrete_receptors=discrete_receptors,
+            deposition_config=deposition_config,
         )
     except Exception as exc:
         errors.append(f"Failed to build AERMODProject: {exc}")
@@ -1805,6 +2214,8 @@ def run_multi_pollutant_pipeline(
     dem_margin_m: float = 0.0,
     nad_grids_dir: Optional[str] = None,
     confirm_openpit_rectangles: bool = True,
+    discrete_receptors: Optional[Sequence[Any]] = None,
+    deposition_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute multi-pollutant runs in batch, each in its own fresh subfolder."""
     base_out = Path(output_dir).resolve()
@@ -1847,6 +2258,8 @@ def run_multi_pollutant_pipeline(
             dem_margin_m=dem_margin_m,
             nad_grids_dir=nad_grids_dir,
             confirm_openpit_rectangles=confirm_openpit_rectangles,
+            discrete_receptors=discrete_receptors,
+            deposition_config=deposition_config,
         )
         runs[pol] = res
         for w in res.get("warnings", []):

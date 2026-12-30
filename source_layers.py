@@ -37,6 +37,7 @@ from .core.schema import (
     get_schema_fields,
     validate_attributes,
 )
+from .core.terrain_prep import fit_rotated_openpit, openpit_corners_from_params
 
 
 def _get_qgis_variant_type(py_type: type) -> Any:
@@ -56,10 +57,10 @@ def create_or_activate_source_layer(
     project: Optional[Any] = None,
     iface: Optional[Any] = None,
 ) -> Optional[Any]:
-    """Create or activate a fixed-schema source layer in QGIS.
+    """Create or activate a fixed-schema source or receptor layer in QGIS.
 
     Args:
-        layer_type: One of 'POINT', 'LINE', 'AREAPOLY', 'OPENPIT'.
+        layer_type: One of 'POINT', 'LINE', 'AREAPOLY', 'OPENPIT', 'RECEPTOR'.
         project: QgsProject instance (defaults to QgsProject.instance()).
         iface: QgisInterface instance (optional, used to trigger edit mode and add feature tool).
 
@@ -71,7 +72,7 @@ def create_or_activate_source_layer(
 
     st_upper = layer_type.upper()
     if st_upper not in SCHEMAS:
-        raise ValueError(f"Unknown source type '{layer_type}'. Expected: {list(SCHEMAS.keys())}")
+        raise ValueError(f"Unknown layer type '{layer_type}'. Expected: {list(SCHEMAS.keys())}")
 
     proj = project or QgsProject.instance()
     layer_name = LAYER_NAMES[st_upper]
@@ -118,23 +119,15 @@ def create_or_activate_source_layer(
 
 
 def export_qgis_layers_to_dict(project: Optional[Any] = None) -> Dict[str, Any]:
-    """Export all digitized AERMOD source layers in the project to a standardized dictionary.
+    """Export all digitized AERMOD source and receptor layers to a standardized dictionary.
 
-    Extracts geometries and attributes, transforming coordinates to projected metric UTM
-    if needed so AERMOD receives distances in meters.
+    Extracts geometries and attributes, transforming coordinates to the project CRS.
 
     Args:
         project: QgsProject instance (defaults to QgsProject.instance()).
 
     Returns:
-        Standardized sources dictionary:
-        {
-            "crs": str,
-            "POINT": [...],
-            "LINE": [...],
-            "AREAPOLY": [...],
-            "OPENPIT": [...]
-        }
+        Standardized dictionary with keys: crs, POINT, LINE, AREAPOLY, OPENPIT, RECEPTOR.
     """
     if not HAS_QGIS:
         raise RuntimeError("QGIS libraries (qgis.core) are not available in this environment.")
@@ -149,9 +142,10 @@ def export_qgis_layers_to_dict(project: Optional[Any] = None) -> Dict[str, Any]:
         "LINE": [],
         "AREAPOLY": [],
         "OPENPIT": [],
+        "RECEPTOR": [],
     }
 
-    for stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT"):
+    for stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT", "RECEPTOR"):
         layer_name = LAYER_NAMES[stype]
         matching_layers = proj.mapLayersByName(layer_name)
         if not matching_layers:
@@ -181,6 +175,12 @@ def export_qgis_layers_to_dict(project: Optional[Any] = None) -> Dict[str, Any]:
                 attrs["x"] = float(pt.x())
                 attrs["y"] = float(pt.y())
                 result["POINT"].append(attrs)
+
+            elif stype == "RECEPTOR":
+                pt = geom.asPoint()
+                attrs["x"] = float(pt.x())
+                attrs["y"] = float(pt.y())
+                result["RECEPTOR"].append(attrs)
 
             elif stype == "LINE":
                 polyline = geom.asPolyline()
@@ -214,16 +214,27 @@ def export_qgis_layers_to_dict(project: Optional[Any] = None) -> Dict[str, Any]:
                         if len(verts) > 3 and verts[0] == verts[-1]:
                             verts = verts[:-1]
                         attrs["vertices"] = verts
-                        xs = [float(p.x()) for p in ring]
-                        ys = [float(p.y()) for p in ring]
-                        min_x, max_x = min(xs), max(xs)
-                        min_y, max_y = min(ys), max(ys)
-                        attrs["x"] = float((min_x + max_x) / 2.0)
-                        attrs["y"] = float((min_y + max_y) / 2.0)
-                        attrs["x_sw"] = float(min_x)
-                        attrs["y_sw"] = float(min_y)
-                        attrs["x_dimension"] = max(10.0, float(max_x - min_x))
-                        attrs["y_dimension"] = max(10.0, float(max_y - min_y))
+                        try:
+                            fit = fit_rotated_openpit(verts)
+                            attrs["x"] = float(fit["center_x"])
+                            attrs["y"] = float(fit["center_y"])
+                            attrs["x_sw"] = float(fit["x_sw"])
+                            attrs["y_sw"] = float(fit["y_sw"])
+                            attrs["x_dimension"] = max(10.0, float(fit["x_dimension"]))
+                            attrs["y_dimension"] = max(10.0, float(fit["y_dimension"]))
+                            if attrs.get("angle") is None:
+                                attrs["angle"] = float(fit["angle"])
+                        except ValueError:
+                            xs = [float(p.x()) for p in ring]
+                            ys = [float(p.y()) for p in ring]
+                            min_x, max_x = min(xs), max(xs)
+                            min_y, max_y = min(ys), max(ys)
+                            attrs["x"] = float((min_x + max_x) / 2.0)
+                            attrs["y"] = float((min_y + max_y) / 2.0)
+                            attrs["x_sw"] = float(min_x)
+                            attrs["y_sw"] = float(min_y)
+                            attrs["x_dimension"] = max(10.0, float(max_x - min_x))
+                            attrs["y_dimension"] = max(10.0, float(max_y - min_y))
                 else:
                     pt = geom.asPoint()
                     attrs["x"] = float(pt.x())
@@ -242,22 +253,23 @@ def import_sources_to_qgis_layers(
     iface: Optional[Any] = None,
     clear_existing: bool = False,
 ) -> Dict[str, int]:
-    """Import sources into QGIS layers from a standardized dictionary (e.g. from Excel).
+    """Import sources and discrete receptors into QGIS layers from a standardized dictionary.
 
     Creates layers if absent, builds geometries, sets attributes, and adds features.
 
     Args:
-        sources_dict: Standardized dictionary containing POINT, LINE, AREAPOLY, OPENPIT.
+        sources_dict: Standardized dictionary containing POINT, LINE, AREAPOLY, OPENPIT, RECEPTOR.
         project: QgsProject instance (defaults to QgsProject.instance()).
         iface: QgisInterface instance.
         clear_existing: If True, removes existing features before importing.
 
     Returns:
-        Dictionary mapping source types to number of features imported.
+        Dictionary mapping layer types to number of features imported.
     """
     if not HAS_QGIS:
         raise RuntimeError("QGIS libraries (qgis.core) are not available in this environment.")
 
+    import math
     from qgis.core import QgsPointXY, QgsCoordinateReferenceSystem, QgsCoordinateTransform
 
     proj = project or QgsProject.instance()
@@ -268,8 +280,8 @@ def import_sources_to_qgis_layers(
 
     present_sheets = sources_dict.get("_present_sheets")
 
-    for stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT"):
-        # Skip source types whose sheets were not present in the imported workbook
+    for stype in ("POINT", "LINE", "AREAPOLY", "OPENPIT", "RECEPTOR"):
+        # Skip types whose sheets were not present in the imported workbook
         if present_sheets is not None and stype not in present_sheets:
             continue
 
@@ -310,12 +322,11 @@ def import_sources_to_qgis_layers(
                     fname = field.name()
                     if fname in item:
                         val = item[fname]
-                        # Handle NULL or None
                         if val is not None:
                             feat.setAttribute(fname, val)
 
                 geom = None
-                if stype == "POINT":
+                if stype in ("POINT", "RECEPTOR"):
                     x = float(item.get("x", 0.0))
                     y = float(item.get("y", 0.0))
                     geom = QgsGeometry.fromPointXY(QgsPointXY(x, y))
@@ -341,9 +352,6 @@ def import_sources_to_qgis_layers(
                         geom = QgsGeometry.fromPolygonXY([pts])
 
                 elif stype == "OPENPIT":
-                    # If custom polygon vertices are present and dimensions were not modified,
-                    # preserve the original polygon geometry (e.g. diamond, trapezoid, irregular pit).
-                    # Otherwise, rebuild rectangle from (x, y) and dimensions (x_dimension, y_dimension).
                     verts = item.get("vertices", [])
                     dims_edited = item.get("_dimensions_edited", False)
                     if verts and len(verts) >= 3 and not dims_edited:
@@ -356,15 +364,14 @@ def import_sources_to_qgis_layers(
                         y = float(item.get("y", 0.0))
                         x_dim = max(10.0, float(item.get("x_dimension", 100.0)))
                         y_dim = max(10.0, float(item.get("y_dimension", 100.0)))
-                        hx = x_dim / 2.0
-                        hy = y_dim / 2.0
-                        pts = [
-                            QgsPointXY(x - hx, y - hy),
-                            QgsPointXY(x + hx, y - hy),
-                            QgsPointXY(x + hx, y + hy),
-                            QgsPointXY(x - hx, y + hy),
-                            QgsPointXY(x - hx, y - hy),
-                        ]
+                        angle_deg = float(item.get("angle") or 0.0)
+                        rad = math.radians(angle_deg)
+                        cos_a, sin_a = math.cos(rad), math.sin(rad)
+                        x_sw = x - (x_dim / 2.0) * cos_a - (y_dim / 2.0) * sin_a
+                        y_sw = y + (x_dim / 2.0) * sin_a - (y_dim / 2.0) * cos_a
+                        corners = openpit_corners_from_params(x_sw, y_sw, x_dim, y_dim, angle_deg)
+                        pts = [QgsPointXY(px, py) for px, py in corners]
+                        pts.append(pts[0])
                         geom = QgsGeometry.fromPolygonXY([pts])
 
                 if geom and not geom.isEmpty():
@@ -376,7 +383,6 @@ def import_sources_to_qgis_layers(
             if new_features:
                 layer.addFeatures(new_features)
 
-            # Leave edit session open so the user can review and Undo (Ctrl+Z) in QGIS
             layer.updateExtents()
             counts[stype] = len(new_features)
         except Exception as exc:

@@ -681,9 +681,14 @@ class AermodDockWidget(QDockWidget):
         self.btn_add_poly.clicked.connect(lambda: self._on_add_source_clicked("AREAPOLY"))
         btn_grid.addWidget(self.btn_add_poly)
 
-        self.btn_add_pit = QPushButton("Add OpenPit (Surface Mines, Quarries)")
+        self.btn_add_pit = QPushButton("Add OpenPit (Surface Mines, Quarries — rotated polygons supported)")
         self.btn_add_pit.clicked.connect(lambda: self._on_add_source_clicked("OPENPIT"))
         btn_grid.addWidget(self.btn_add_pit)
+
+        self.btn_add_receptor = QPushButton("Add Discrete Receptor Point (DISCCART)")
+        self.btn_add_receptor.setToolTip("Digitize discrete receptor locations (e.g. monitoring stations, settlements).")
+        self.btn_add_receptor.clicked.connect(lambda: self._on_add_source_clicked("RECEPTOR"))
+        btn_grid.addWidget(self.btn_add_receptor)
 
         layout.addLayout(btn_grid)
 
@@ -871,6 +876,63 @@ class AermodDockWidget(QDockWidget):
 
         layout.addWidget(grp_params)
 
+        # Optional Deposition group (no silent scientific defaults)
+        grp_dep = QGroupBox("Deposition (Optional — blank values are never defaulted)")
+        form_dep = QFormLayout(grp_dep)
+
+        dep_out_row = QWidget()
+        dep_out_layout = QHBoxLayout(dep_out_row)
+        dep_out_layout.setContentsMargins(0, 0, 0, 0)
+        self.chk_depos = QCheckBox("DEPOS")
+        self.chk_ddep = QCheckBox("DDEP")
+        self.chk_wdep = QCheckBox("WDEP")
+        dep_out_layout.addWidget(self.chk_depos)
+        dep_out_layout.addWidget(self.chk_ddep)
+        dep_out_layout.addWidget(self.chk_wdep)
+        form_dep.addRow("Output Flags:", dep_out_row)
+
+        self.cmb_dep_mode = QComboBox()
+        self.cmb_dep_mode.addItems(["NONE", "PARTICLE", "GAS"])
+        form_dep.addRow("Deposition Mode:", self.cmb_dep_mode)
+
+        self.txt_part_diam = QLineEdit()
+        self.txt_part_diam.setPlaceholderText("e.g. 2.5, 10.0 (µm, comma-separated)")
+        form_dep.addRow("PARTDIAM (µm):", self.txt_part_diam)
+
+        self.txt_part_frac = QLineEdit()
+        self.txt_part_frac.setPlaceholderText("e.g. 0.4, 0.6 (must sum to ~1.0)")
+        form_dep.addRow("MASSFRAX:", self.txt_part_frac)
+
+        self.txt_part_dens = QLineEdit()
+        self.txt_part_dens.setPlaceholderText("e.g. 1.0, 1.0 (g/cm³)")
+        form_dep.addRow("PARTDENS (g/cm³):", self.txt_part_dens)
+
+        self.cmb_diam_conv = QComboBox()
+        self.cmb_diam_conv.addItems(["", "stokes", "aerodynamic"])
+        self.cmb_diam_conv.setToolTip(
+            "AERMOD settles PARTDIAM by Stokes' law using PARTDENS. "
+            "Aerodynamic diameters require density 1.0 g/cm³ or conversion to Stokes diameter."
+        )
+        form_dep.addRow("Diameter Convention:", self.cmb_diam_conv)
+
+        self.txt_gas_da = QLineEdit()
+        self.txt_gas_da.setPlaceholderText("Da in cm²/s (GASDEPOS requires ALPHA)")
+        form_dep.addRow("GAS Da (cm²/s):", self.txt_gas_da)
+
+        self.txt_gas_dw = QLineEdit()
+        self.txt_gas_dw.setPlaceholderText("Dw in cm²/s")
+        form_dep.addRow("GAS Dw (cm²/s):", self.txt_gas_dw)
+
+        self.txt_gas_rcl = QLineEdit()
+        self.txt_gas_rcl.setPlaceholderText("rcl in s/cm")
+        form_dep.addRow("GAS rcl (s/cm):", self.txt_gas_rcl)
+
+        self.txt_gas_henry = QLineEdit()
+        self.txt_gas_henry.setPlaceholderText("Henry constant (Pa·m³/mol)")
+        form_dep.addRow("GAS Henry:", self.txt_gas_henry)
+
+        layout.addWidget(grp_dep)
+
         btn_run_box = QHBoxLayout()
         self.btn_pre_check = QPushButton("Pre-Run Check")
         self.btn_pre_check.setToolTip("Verify stack heights, emission rates, and met data before running.")
@@ -909,6 +971,31 @@ class AermodDockWidget(QDockWidget):
             pols.append("NOx")
         return pols
 
+    def _get_deposition_config(self) -> Optional[Dict[str, Any]]:
+        outputs = []
+        if hasattr(self, "chk_depos") and self.chk_depos.isChecked():
+            outputs.append("DEPOS")
+        if hasattr(self, "chk_ddep") and self.chk_ddep.isChecked():
+            outputs.append("DDEP")
+        if hasattr(self, "chk_wdep") and self.chk_wdep.isChecked():
+            outputs.append("WDEP")
+        mode = self.cmb_dep_mode.currentText().strip().upper() if hasattr(self, "cmb_dep_mode") else "NONE"
+        if mode == "NONE" and not outputs:
+            return None
+        cfg: Dict[str, Any] = {"mode": mode, "deposition_outputs": outputs}
+        if mode == "PARTICLE":
+            cfg["diameters"] = self.txt_part_diam.text().strip()
+            cfg["mass_fractions"] = self.txt_part_frac.text().strip()
+            cfg["densities"] = self.txt_part_dens.text().strip()
+            conv = self.cmb_diam_conv.currentText().strip()
+            cfg["diameter_convention"] = conv or None
+        elif mode == "GAS":
+            cfg["diffusivity"] = self.txt_gas_da.text().strip()
+            cfg["diffusivity_water"] = self.txt_gas_dw.text().strip()
+            cfg["cuticular_resistance"] = self.txt_gas_rcl.text().strip()
+            cfg["henry_constant"] = self.txt_gas_henry.text().strip()
+        return cfg
+
     def _on_pre_run_check_clicked(self):
         """Execute pre-run validator to check parameters before calling binary."""
         from .core.aermod_runner import validate_aermod_pre_run
@@ -916,6 +1003,7 @@ class AermodDockWidget(QDockWidget):
         pfl_path = self.fw_pfl.filePath().strip()
         avg_time = self.cmb_avg_time.currentText()
         selected_pols = self._get_selected_pollutants() or ["PM10"]
+        dep_cfg = self._get_deposition_config()
 
         self.txt_run_log.clear()
         self.txt_run_log.append("=== Running AERMOD Pre-Run Validation ===\n")
@@ -937,6 +1025,7 @@ class AermodDockWidget(QDockWidget):
                 pfl_path=pfl_path if os.path.isfile(pfl_path) else None,
                 pollutant=pol,
                 avg_time=avg_time,
+                deposition_config=dep_cfg,
             )
             if not is_v:
                 all_valid = False
@@ -987,6 +1076,7 @@ class AermodDockWidget(QDockWidget):
         avg_time = self.cmb_avg_time.currentText()
         grid_spacing = self.spin_grid_spacing.value()
         grid_radius = self.spin_grid_radius.value()
+        dep_cfg = self._get_deposition_config()
 
         if not sfc_path or not os.path.isfile(sfc_path):
             QMessageBox.warning(self, "Missing Met", "Please select a valid .sfc surface meteorology file.")
@@ -1003,7 +1093,7 @@ class AermodDockWidget(QDockWidget):
         self.txt_run_log.append(f"Selected Pollutant(s): {', '.join(selected_pollutants)}")
         self.txt_run_log.append(f"Averaging Period: {avg_time}h | Grid: {grid_spacing}m spacing, {grid_radius}m radius\n")
 
-        # 1. Export digitized QGIS source layers
+        # 1. Export digitized QGIS source and receptor layers
         try:
             sources_dict = export_qgis_layers_to_dict()
             total_srcs = (
@@ -1012,31 +1102,36 @@ class AermodDockWidget(QDockWidget):
                 + len(sources_dict.get("AREAPOLY", []))
                 + len(sources_dict.get("OPENPIT", []))
             )
-            self.txt_run_log.append(f"Exported {total_srcs} source feature(s) from active project layers.")
+            total_recs = len(sources_dict.get("RECEPTOR", []))
+            self.txt_run_log.append(
+                f"Exported {total_srcs} source feature(s) and {total_recs} discrete receptor(s) from active project layers."
+            )
         except Exception as exc:
             self.txt_run_log.append(f"Failed to export source layers: {exc}")
             sources_dict = {}
 
-        # Confirm modeled rectangle for any non-rectangular OPENPIT
+        # Confirm modeled rotated rectangle for any non-rectangular OPENPIT
         from .core.terrain_prep import check_non_rectangular_openpits
         non_rect_pits = check_non_rectangular_openpits(sources_dict)
         if non_rect_pits:
             details = "\n".join(
                 f"  - {p['source_id']}: SW=({p['modeled_x_sw']:.1f}, {p['modeled_y_sw']:.1f}), "
-                f"{p['modeled_x_dimension']:.1f} x {p['modeled_y_dimension']:.1f} m"
+                f"{p['modeled_x_dimension']:.1f} x {p['modeled_y_dimension']:.1f} m, "
+                f"angle={p.get('modeled_angle', 0.0):.2f} deg "
+                f"(area diff {p.get('area_diff_pct', 0.0):.2f}%)"
                 for p in non_rect_pits
             )
             reply = QMessageBox.question(
                 self,
                 "Confirm OPENPIT Rectangle(s)",
-                "AERMOD models OPENPIT sources as axis-aligned rectangles.\n"
+                "AERMOD models OPENPIT sources as rectangles (optionally rotated via angle).\n"
                 "The following non-rectangular pit(s) will be modeled as:\n\n"
-                f"{details}\n\nProceed with these rectangles?",
+                f"{details}\n\nProceed with these fitted rectangles?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
             if reply != QMessageBox.Yes:
-                self.txt_run_log.append("Run cancelled: OPENPIT bounding rectangle(s) not confirmed.")
+                self.txt_run_log.append("Run cancelled: OPENPIT fitted rectangle(s) not confirmed.")
                 return
 
         # 2. Invoke core runner in background worker thread to prevent freezing QGIS
@@ -1055,6 +1150,7 @@ class AermodDockWidget(QDockWidget):
             "terrain_type": terrain_mode,
             "regulatory_default": True,
             "confirm_openpit_rectangles": True,
+            "deposition_config": dep_cfg,
             "timeout_seconds": 3600,
         }
         self._last_run_kwargs = dict(run_kwargs)

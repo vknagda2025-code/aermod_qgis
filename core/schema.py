@@ -23,12 +23,14 @@ class SourceField:
 
 
 SOURCE_TYPES = ("POINT", "LINE", "AREAPOLY", "OPENPIT")
+RECEPTOR_TYPE = "RECEPTOR"
 
 LAYER_NAMES = {
     "POINT": "AERMOD_POINT",
     "LINE": "AERMOD_LINE",
     "AREAPOLY": "AERMOD_AREAPOLY",
     "OPENPIT": "AERMOD_OPENPIT",
+    "RECEPTOR": "AERMOD_RECEPTOR",
 }
 
 GEOM_TYPES = {
@@ -36,6 +38,7 @@ GEOM_TYPES = {
     "LINE": "LineString",
     "AREAPOLY": "Polygon",
     "OPENPIT": "Polygon",
+    "RECEPTOR": "Point",
 }
 
 # Fixed schemas strictly adhering to the specification.
@@ -64,10 +67,12 @@ SCHEMAS: Dict[str, List[SourceField]] = {
         SourceField("emis_so2", float, None, "g/s", "SO2 emission rate (g/s)"),
         SourceField("emis_nox", float, None, "g/s", "NOx emission rate (g/s)"),
         SourceField("release_h", float, 1.0, "m", "Release height above ground"),
-        SourceField("init_sy", float, 5.0, "m", "Initial lateral dispersion parameter sigma-y"),
-        SourceField("init_sz", float, 1.0, "m", "Initial vertical dispersion parameter sigma-z"),
+        SourceField("init_sy", float, 5.0, "m", "Initial lateral dispersion parameter sigma-y (m, used in VOLUME road mode)"),
+        SourceField("init_sz", float, 1.0, "m", "Initial vertical dispersion parameter sigma-z (m)"),
         SourceField("width_m", float, 10.0, "m", "Width of the line/roadway"),
         SourceField("base_elev", float, 0.0, "m", "Source base elevation above MSL"),
+        SourceField("road_mode", str, "LINE", "", "Road representation: 'LINE' (default) or 'VOLUME'"),
+        SourceField("vol_spacing", float, None, "m", "Center-to-center spacing (m) for VOLUME road mode (required when road_mode='VOLUME')"),
     ],
     "AREAPOLY": [
         SourceField("source_id", str, "AREA1", "", "Unique source identifier"),
@@ -92,15 +97,23 @@ SCHEMAS: Dict[str, List[SourceField]] = {
         SourceField("release_h", float, 0.0, "m", "Release height above ground"),
         SourceField("pit_depth", float, 10.0, "m", "Average pit depth"),
         SourceField("base_elev", float, 0.0, "m", "Source base elevation above MSL"),
+        SourceField("angle", float, None, "deg", "Clockwise rotation angle from North (-180 to 180 deg; auto-fit from polygon if blank)"),
+    ],
+    "RECEPTOR": [
+        SourceField("receptor_id", str, "R1", "", "Unique discrete receptor identifier"),
+        SourceField("z_elev", float, 0.0, "m", "Receptor terrain elevation above MSL (updated by AERMAP in ELEVATED mode)"),
+        SourceField("z_hill", float, 0.0, "m", "Hill height scale above MSL (updated by AERMAP in ELEVATED mode)"),
+        SourceField("z_flag", float, 0.0, "m", "Flagpole receptor height above local ground"),
+        SourceField("label", str, "", "", "Optional receptor name/label (not written to AERMOD)"),
     ],
 }
 
 
 def get_schema_fields(source_type: str) -> List[SourceField]:
-    """Return the list of field definitions for a given source type.
+    """Return the list of field definitions for a given source or receptor layer type.
 
     Args:
-        source_type: One of 'POINT', 'LINE', 'AREAPOLY', 'OPENPIT'.
+        source_type: One of 'POINT', 'LINE', 'AREAPOLY', 'OPENPIT', 'RECEPTOR'.
 
     Returns:
         List of SourceField objects.

@@ -208,6 +208,16 @@ def _project_bounds_from_aermod(project: AERMODProject) -> Tuple[float, float, f
             for vx, vy in src.vertices:
                 xs.append(float(vx))
                 ys.append(float(vy))
+        elif hasattr(src, "x_dimension") and hasattr(src, "y_dimension") and hasattr(src, "angle"):
+            rad = math.radians(float(src.angle or 0.0))
+            sin_a, cos_a = math.sin(rad), math.cos(rad)
+            xd, yd = float(src.x_dimension), float(src.y_dimension)
+            x1, y1 = float(src.x_coord), float(src.y_coord)
+            x2, y2 = x1 + yd * sin_a, y1 + yd * cos_a
+            x3, y3 = x2 + xd * cos_a, y2 - xd * sin_a
+            x4, y4 = x3 - yd * sin_a, y3 - yd * cos_a
+            xs.extend([x1, x2, x3, x4])
+            ys.extend([y1, y2, y3, y4])
         else:
             if hasattr(src, "x_coord") and hasattr(src, "y_coord"):
                 xs.append(float(src.x_coord))
@@ -478,11 +488,174 @@ def inspect_and_validate_dem(
     return info
 
 
-def check_non_rectangular_openpits(sources_data: Any) -> List[Dict[str, Any]]:
-    """Return OPENPIT sources whose drawn polygon is not an axis-aligned rectangle.
+def _convex_hull_2d(pts: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """Compute the 2D convex hull (CCW) using Andrew's monotone chain."""
+    unique = sorted({(float(p[0]), float(p[1])) for p in pts})
+    if len(unique) <= 2:
+        return unique
 
-    AERMOD's OPENPIT keyword models a rectangle only. Callers should show the
-    returned bounding rectangle to the user and ask for confirmation.
+    def _cross(o: Tuple[float, float], a: Tuple[float, float], b: Tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: List[Tuple[float, float]] = []
+    for p in unique:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+
+    upper: List[Tuple[float, float]] = []
+    for p in reversed(unique):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+
+    return lower[:-1] + upper[:-1]
+
+
+def _poly_area_2d(pts: Sequence[Tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    total = 0.0
+    for i in range(n):
+        j = (i + 1) % n
+        total += pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1]
+    return abs(total) / 2.0
+
+
+def normalize_openpit_angle(angle_deg: float) -> float:
+    """Normalize an AERMOD OPENPIT rotation angle into (-180, 180] degrees."""
+    a = ((float(angle_deg) + 180.0) % 360.0) - 180.0
+    if abs(a) < 1e-6:
+        return 0.0
+    if a == -180.0:
+        return 180.0
+    return a
+
+
+def openpit_corners_from_params(
+    x_sw: float, y_sw: float, x_dim: float, y_dim: float, angle_deg: float = 0.0
+) -> List[Tuple[float, float]]:
+    """Return the 4 OPENPIT corners matching EPA AERMOD soset.f OPARM (lines 3604-3623)."""
+    rad = math.radians(float(angle_deg))
+    sin_a, cos_a = math.sin(rad), math.cos(rad)
+    x1, y1 = float(x_sw), float(y_sw)
+    x2, y2 = x1 + y_dim * sin_a, y1 + y_dim * cos_a
+    x3, y3 = x2 + x_dim * cos_a, y2 - x_dim * sin_a
+    x4, y4 = x3 - y_dim * sin_a, y3 - y_dim * cos_a
+    return [(x1, y1), (x2, y2), (x3, y3), (x4, y4)]
+
+
+def fit_rotated_openpit(
+    vertices: Sequence[Tuple[float, float]],
+    angle_tolerance_deg: float = 0.05,
+    corner_tolerance_m: float = 0.5,
+    area_tolerance_frac: float = 0.01,
+) -> Dict[str, Any]:
+    """Fit the minimum-area rotated rectangle matching AERMOD's OPENPIT geometry.
+
+    Uses AERMOD's exact rotation frame (verified against ``pyaermod.Validator._openpit_vertices``):
+    - ``angle`` is clockwise from North in degrees (normalized to ``(-45, 45]`` so
+      axis-aligned rectangles always yield ``0.0`` and all angles stay within ``[-180, 180]``).
+    - ``u_x = (cos(angle), -sin(angle))`` along ``x_dimension``
+    - ``u_y = (sin(angle),  cos(angle))`` along ``y_dimension``
+    - ``(x_sw, y_sw)`` is the corner at ``(min_ux, min_uy)``.
+    """
+    pts = [(float(p[0]), float(p[1])) for p in vertices]
+    if len(pts) > 1 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-6:
+        pts = pts[:-1]
+    if len(pts) < 3:
+        raise ValueError("At least 3 polygon vertices are required to fit an OPENPIT rectangle.")
+
+    hull = _convex_hull_2d(pts)
+    if len(hull) < 3:
+        raise ValueError("OPENPIT polygon vertices are collinear or degenerate.")
+
+    # Candidate orientations: always include axis-aligned 0 deg plus every hull edge
+    candidate_angles: List[float] = [0.0]
+    n_h = len(hull)
+    for i in range(n_h):
+        dx = hull[(i + 1) % n_h][0] - hull[i][0]
+        dy = hull[(i + 1) % n_h][1] - hull[i][1]
+        if math.hypot(dx, dy) < 1e-9:
+            continue
+        raw_deg = math.degrees(math.atan2(-dy, dx))
+        # Fold into (-45, 45] because rotating by +/-90 deg simply swaps X/Y sides
+        while raw_deg <= -45.0:
+            raw_deg += 90.0
+        while raw_deg > 45.0:
+            raw_deg -= 90.0
+        if abs(raw_deg) < angle_tolerance_deg:
+            raw_deg = 0.0
+        candidate_angles.append(raw_deg)
+
+    best: Optional[Dict[str, Any]] = None
+    for ang in candidate_angles:
+        rad = math.radians(ang)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+        uxs = [p[0] * cos_a - p[1] * sin_a for p in hull]
+        uys = [p[0] * sin_a + p[1] * cos_a for p in hull]
+        min_ux, max_ux = min(uxs), max(uxs)
+        min_uy, max_uy = min(uys), max(uys)
+        x_dim = max_ux - min_ux
+        y_dim = max_uy - min_uy
+        area = x_dim * y_dim
+        if best is None or area < best["modeled_area"] - 1e-6 or (
+            abs(area - best["modeled_area"]) <= 1e-6 and abs(ang) < abs(best["angle"])
+        ):
+            x_sw = min_ux * cos_a + min_uy * sin_a
+            y_sw = -min_ux * sin_a + min_uy * cos_a
+            cx = ((min_ux + max_ux) / 2.0) * cos_a + ((min_uy + max_uy) / 2.0) * sin_a
+            cy = -((min_ux + max_ux) / 2.0) * sin_a + ((min_uy + max_uy) / 2.0) * cos_a
+            best = {
+                "x_sw": x_sw,
+                "y_sw": y_sw,
+                "x_dimension": x_dim,
+                "y_dimension": y_dim,
+                "angle": round(normalize_openpit_angle(ang), 4),
+                "center_x": cx,
+                "center_y": cy,
+                "modeled_area": area,
+            }
+
+    assert best is not None
+    corners = openpit_corners_from_params(
+        best["x_sw"], best["y_sw"], best["x_dimension"], best["y_dimension"], best["angle"]
+    )
+    orig_area = _poly_area_2d(pts)
+    area_diff = abs(best["modeled_area"] - orig_area)
+    area_diff_pct = (100.0 * area_diff / orig_area) if orig_area > 0 else 0.0
+
+    # Check if original polygon matches the 4 fitted corners within tolerance
+    max_corner_err = float("inf")
+    if len(pts) == 4:
+        max_corner_err = max(
+            min(math.hypot(px - cx, py - cy) for cx, cy in corners)
+            for px, py in pts
+        )
+    is_rect = (
+        len(pts) == 4
+        and max_corner_err <= corner_tolerance_m
+        and area_diff <= area_tolerance_frac * max(orig_area, 1.0)
+    )
+    best.update({
+        "corners": corners,
+        "original_area": orig_area,
+        "area_diff_pct": round(area_diff_pct, 3),
+        "max_corner_error_m": None if math.isinf(max_corner_err) else round(max_corner_err, 4),
+        "is_rectangular": is_rect,
+        "is_rotated": abs(best["angle"]) > angle_tolerance_deg,
+    })
+    return best
+
+
+def check_non_rectangular_openpits(sources_data: Any) -> List[Dict[str, Any]]:
+    """Return OPENPIT sources whose drawn polygon deviates from a rectangle (axis-aligned or rotated).
+
+    AERMOD's OPENPIT keyword models a rectangle (optionally rotated via ``angle``).
+    Exact rotated rectangles are NOT flagged because AERMOD represents them exactly;
+    only genuinely non-rectangular polygons (trapezoids, L-shapes, irregular pits) are returned
+    with their fitted minimum-area rotated rectangle for user confirmation.
     """
     non_rect: List[Dict[str, Any]] = []
 
@@ -492,21 +665,23 @@ def check_non_rectangular_openpits(sources_data: Any) -> List[Dict[str, Any]]:
             pts = pts[:-1]
         if len(pts) < 3:
             return
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        min_x, max_x = min(xs), max(xs)
-        min_y, max_y = min(ys), max(ys)
-        expected_corners = {(round(min_x, 2), round(min_y, 2)), (round(max_x, 2), round(min_y, 2)),
-                            (round(max_x, 2), round(max_y, 2)), (round(min_x, 2), round(max_y, 2))}
-        actual_corners = {(round(x, 2), round(y, 2)) for x, y in pts}
-        if len(pts) != 4 or actual_corners != expected_corners:
+        try:
+            fit = fit_rotated_openpit(pts)
+        except ValueError:
+            return
+        if not fit["is_rectangular"]:
             non_rect.append({
                 "source_id": sid,
                 "original_vertices": pts,
-                "modeled_x_sw": min_x,
-                "modeled_y_sw": min_y,
-                "modeled_x_dimension": max_x - min_x,
-                "modeled_y_dimension": max_y - min_y,
+                "modeled_x_sw": fit["x_sw"],
+                "modeled_y_sw": fit["y_sw"],
+                "modeled_x_dimension": fit["x_dimension"],
+                "modeled_y_dimension": fit["y_dimension"],
+                "modeled_angle": fit["angle"],
+                "original_area": fit["original_area"],
+                "modeled_area": fit["modeled_area"],
+                "area_diff_pct": fit["area_diff_pct"],
+                "is_rotated": fit["is_rotated"],
             })
 
     if isinstance(sources_data, dict) and sources_data.get("type") == "FeatureCollection":

@@ -159,7 +159,7 @@ Every AERMOD run and AERMET Route B run writes `run_record.json` inside its run 
 pytest -v tests/
 ```
 Latest run in this repository (without `EPA_BIN_DIR` or EPA reference test-case bundles):
-- **`56 passed, 6 skipped`** across `tests/test_core.py` (59 tests) and `tests/test_epa_parity.py` (3 tests).
+- **`68 passed, 6 skipped`** across `tests/test_core.py` (71 tests) and `tests/test_epa_parity.py` (3 tests).
 
 ### Skipped Tests (Require Official EPA Binaries / Reference Archives)
 All 6 skipped tests read `EPA_BIN_DIR` (never hardcoded paths like `/usr/local/bin`) and skip honestly when absent:
@@ -183,12 +183,14 @@ pytest -v tests\test_epa_parity.py
 ## 7. Known Limitations
 
 - **EPA parity not yet executed**: Official EPA AERMOD, AERMET, and AERMAP reference test-case suites have not yet been run against this plugin. Hand tests in Windows Command Prompt using saved `.inp` files are also still pending.
-- **No live QGIS GUI / Windows 11 test yet** on the refactored Phases 1–4 code.
-- **Optional `rh` / `cloud` columns in Excel**: QA-checked only; not exported into `ONSITE`.
+- **No live QGIS GUI / Windows 11 test yet** on the refactored Tabs 1–3 code.
+- **Optional `rh` / `cloud` columns in Excel**: QA-checked only; not exported into `ONSITE`. On-site Excel alone without a `SURFACE` file is rejected because it provides no cloud/radiation source.
 - **Southern Hemisphere UTM zones**: Rejected by `extract_utm_zone_and_datum`.
 - **`base_elev` conflict re-run**: Selecting `AERMAP` vs user-typed `base_elev` in Tab 3 re-runs the worker (including AERMAP) inside a new subfolder.
 - **Contour holes**: `contourf` export does not currently subtract inner rings (holes) from outer polygon bands.
-- **OPENPIT geometry**: AERMOD models pits as axis-aligned rectangles (user is prompted to confirm non-rectangular shapes).
+- **Non-rectangular `OPENPIT` geometry**: Exact rotated rectangles are modeled directly using AERMOD's `angle` field; genuinely non-rectangular polygons (trapezoids, L-shapes, irregular pits) are approximated by their minimum-area fitted rotated rectangle after user confirmation.
+- **Discrete receptors**: Exported as `DISCCART` alongside the Cartesian grid (not yet contoured separately from grid output).
+- **Deposition**: Particle (`PARTDIAM`/`MASSFRAX`/`PARTDENS`) and gas (`GASDEPOS` with non-DFAULT `ALPHA`) apply globally across sources in a run; per-source PSD overrides are not yet exposed in the panel.
 - **Tab 1 `bin/` path**: Route B reads the `bin/` folder selected in Tab 3.
 - **Real AERMET/AERMAP binary tests**: Route B and AERMAP unit tests in this repo use synthetic fake executables; real `aermet.exe`, `aermap.exe`, and GDAL translation must still be verified on your machine.
 
